@@ -251,6 +251,55 @@ fn reclaimed_object_is_uploaded_again() {
     assert_eq!(read_vertices(&gpu, gpu.heap(), &object, layout), expected_vertices(&object, layout));
 }
 
+// end_frame に渡さない間の DrawManager* の領域は回収しない。戻ってきたときに古いハンドルで描いて panic しない
+#[test]
+fn paused_manager_is_not_collected() {
+    let mut config = sample_config();
+    config.gc_unused_frames = 2;
+
+    let Some(mut gpu) = headless(config) else { return };
+    let mut resources = ResourceManager::new(ResourceConfig::for_tests());
+    let layout = VertexLayout::PositionColor;
+    let mut paused = DrawManager2D::new(&mut gpu, camera_2d(), layout);
+    let mut other = DrawManager2D::new(&mut gpu, camera_2d(), layout);
+    let mut object = new_triangle(&gpu, MemoryUpdateType::Static);
+
+    gpu.begin_frame();
+    object.begin();
+    triangle(&mut object, 0.0);
+    object.end(&mut paused);
+    end_frame(&mut gpu, &mut resources, &mut paused);
+    let first = object.core.handles().unwrap();
+
+    // 別の DrawManager* だけを渡すフレームが gc_unused_frames を超えて続く
+    for _ in 0..3 {
+        gpu.begin_frame();
+        end_frame(&mut gpu, &mut resources, &mut other);
+    }
+
+    gpu.begin_frame();
+    object.begin();
+    triangle(&mut object, 0.0);
+    object.end(&mut paused);
+    end_frame(&mut gpu, &mut resources, &mut paused);
+    assert_eq!(object.core.handles().unwrap(), first);
+    assert_eq!(read_vertices(&gpu, gpu.heap(), &object, layout), expected_vertices(&object, layout));
+
+    // 渡されるようになれば、いつもどおり回収する
+    for _ in 0..2 {
+        gpu.begin_frame();
+        end_frame(&mut gpu, &mut resources, &mut paused);
+    }
+
+    gpu.begin_frame();
+    object.begin();
+    triangle(&mut object, 0.0);
+    object.end(&mut paused);
+    assert_ne!(object.core.handles().unwrap(), first);
+    end_frame(&mut gpu, &mut resources, &mut paused);
+    assert_eq!(read_vertices(&gpu, gpu.heap(), &object, layout), expected_vertices(&object, layout));
+}
+
 #[test]
 fn dropped_object_is_freed_at_end_frame() {
     let Some(mut gpu) = headless(sample_config()) else { return };
