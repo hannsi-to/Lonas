@@ -484,7 +484,8 @@ impl GpuContext {
         }
 
         // 8. 後片付け
-        self.heap.collect_garbage(frame, self.config.gc_unused_frames);
+        let manager_ids: Vec<ManagerId> = draw_managers.iter_mut().map(|manager| manager.core().id).collect();
+        self.heap.collect_garbage(frame, self.config.gc_unused_frames, &manager_ids);
         self.renderer.collect_unused(frame, self.config.gc_unused_frames);
 
         for manager in draw_managers.iter_mut().map(|manager| manager.core()) {

@@ -172,9 +172,10 @@ impl Heap {
     }
 
     // end_frame の「8. 後片付け」の GC（§6 解放：GC 方式）。回収したハンドルは DrawManager* ごとに溜まる
-    pub(crate) fn collect_garbage(&mut self, frame: u64, unused_frames: u32) {
+    // managers はそのフレームの end_frame に渡された DrawManager*。渡されていないものの領域は回収しない
+    pub(crate) fn collect_garbage(&mut self, frame: u64, unused_frames: u32, managers: &[ManagerId]) {
         for space in self.spaces.values_mut() {
-            for handle in space.gc.collect(frame, unused_frames) {
+            for handle in space.gc.collect(frame, unused_frames, managers) {
                 space.memory.free(handle);
             }
         }
