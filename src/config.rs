@@ -104,7 +104,7 @@ pub struct BindingConfig {
 }
 
 impl BindingConfig {
-    fn slots(&self) -> [(&'static str, BindingSlot); 13] {
+    pub(crate) fn slots(&self) -> [(&'static str, BindingSlot); 13] {
         [
             ("camera", self.camera),
             ("instances", self.instances),

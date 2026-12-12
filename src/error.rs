@@ -26,6 +26,10 @@ pub enum LonasError {
     // ---- 登録時の入力（§11 ResourceManager）----
     // naga の検査結果。message はエラーの位置を含む
     InvalidShader { message: String },
+    // 2D / 3D・VertexLayout に合わない（ResourceManager::shader_fits、§11 シェーダーとの約束事）
+    IncompatibleShader { message: String },
+    // update_texture_rgba のバイト列の長さが、登録した大きさ（幅 × 高さ × 4）と違う
+    TextureSizeMismatch { width: u32, height: u32, len: usize },
     #[cfg(feature = "image")]
     ImageDecode(image::ImageError),
     // フォントとして読めない（§13 フォントの登録）
@@ -51,6 +55,12 @@ impl fmt::Display for LonasError {
                 write!(f, "{limit} がアダプターの上限を超えています（{requested} > {max}）")
             }
             LonasError::InvalidShader { message } => write!(f, "WGSL のシェーダーが正しくありません:\n{message}"),
+            LonasError::IncompatibleShader { message } => write!(f, "このシェーダーはこの使い方に合いません: {message}"),
+            LonasError::TextureSizeMismatch { width, height, len } => write!(
+                f,
+                "テクスチャの中身の長さが大きさと合いません（{width}×{height} の RGBA は {} バイト、渡したのは {len} バイト）",
+                *width as u64 * *height as u64 * 4,
+            ),
             #[cfg(feature = "image")]
             LonasError::ImageDecode(error) => write!(f, "画像を読み込めません: {error}"),
             #[cfg(feature = "text")]

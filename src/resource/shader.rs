@@ -1,19 +1,26 @@
 // WGSL の検査と解析（§11 ResourceManager・シェーダーとの約束事・uniform の型の検査）
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use naga::proc::Layouter;
-use naga::valid::{Capabilities, ValidationFlags, Validator};
-use naga::{AddressSpace, ArraySize, StorageAccess, TypeInner};
+use naga::valid::{Capabilities, ModuleInfo, ValidationFlags, Validator};
+use naga::{AddressSpace, ArraySize, Binding, Handle, ImageClass, ImageDimension, ScalarKind, ShaderStage, StorageAccess, Type, TypeInner};
 
+use crate::config::BindingConfig;
 use crate::error::LonasError;
+use crate::vertex::VertexLayout;
+use crate::wgsl::{CAMERA_SIZE, Dimension, GLYPH_RECT_SIZE, INSTANCE_2D_SIZE, INSTANCE_3D_SIZE, TEXTURE_RECT_SIZE};
 
 // シェーダーの中のバインディングの種類
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum BindingKind {
     Uniform,
     Storage { read_only: bool },
-    // テクスチャ・サンプラーなど
+    // texture_2d_array<f32>（マルチサンプルでない）。アトラスの形（§11 TextureAtlas）
+    Texture2dArray,
+    // 比較をしない sampler
+    Sampler,
+    // そのほかのテクスチャ・サンプラーなど
     Handle,
 }
 
@@ -36,8 +43,12 @@ pub(crate) struct BindingInfo {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ShaderReflection {
     bindings: HashMap<(u32, u32), BindingInfo>,
+    // 頂点・フラグメントシェーダーが使うバインディング。使わない宣言は wgpu も見ない
+    used_bindings: HashSet<(u32, u32)>,
     // フラグメントシェーダーが書く @location。TAA の動きのベクトル（@location(1)）を書くかを見る（段階 8）
     fragment_outputs: Vec<u32>,
+    // 頂点シェーダーが読む頂点の要素の @location（§11 シェーダーとの約束事：頂点）
+    vertex_inputs: Vec<u32>,
 }
 
 impl ShaderReflection {
@@ -47,6 +58,16 @@ impl ShaderReflection {
 
     pub(crate) fn writes_fragment_output(&self, location: u32) -> bool {
         self.fragment_outputs.contains(&location)
+    }
+
+    // uniform の配列（BindingConfig::uniform の位置の var<storage, read> の配列）の要素の大きさ。なければ None（§11 uniform）
+    pub(crate) fn uniform_size(&self, bindings: &BindingConfig) -> Option<u32> {
+        let slot = bindings.uniform;
+
+        self.binding(slot.group, slot.binding)
+            .filter(|info| info.kind == BindingKind::Storage { read_only: true })
+            .and_then(|info| info.array_element)
+            .map(|element| element.size)
     }
 }
 
@@ -62,28 +83,38 @@ pub(crate) fn check_wgsl(source: &str) -> Result<CheckedShader, LonasError> {
         .map_err(|error| LonasError::InvalidShader { message: error.emit_to_string(source) })?;
 
     // 機能の有無はアダプター次第のため、ここでは既定の範囲で検査する。最終的な検査は GPU 上で作るとき（段階 4 以降）
-    Validator::new(ValidationFlags::all(), Capabilities::default())
+    let info = Validator::new(ValidationFlags::all(), Capabilities::default())
         .validate(&module)
         .map_err(|error| LonasError::InvalidShader { message: error.emit_to_string(source) })?;
 
-    let reflection = reflect(&module)
+    let reflection = reflect(&module, &info)
         .map_err(|error| LonasError::InvalidShader { message: format!("型の大きさを求められません: {error}") })?;
 
     Ok(CheckedShader { module, reflection })
 }
 
-fn reflect(module: &naga::Module) -> Result<ShaderReflection, naga::proc::LayoutError> {
+fn reflect(module: &naga::Module, info: &ModuleInfo) -> Result<ShaderReflection, naga::proc::LayoutError> {
     let mut layouter = Layouter::default();
     layouter.update(module.to_ctx())?;
 
     let mut bindings = HashMap::new();
+    let mut used_bindings = HashSet::new();
 
-    for (_, variable) in module.global_variables.iter() {
+    for (handle, variable) in module.global_variables.iter() {
         let Some(binding) = &variable.binding else { continue };
 
-        let kind = match variable.space {
-            AddressSpace::Uniform => BindingKind::Uniform,
-            AddressSpace::Storage { access } => BindingKind::Storage { read_only: !access.contains(StorageAccess::STORE) },
+        let kind = match (variable.space, &module.types[variable.ty].inner) {
+            (AddressSpace::Uniform, _) => BindingKind::Uniform,
+            (AddressSpace::Storage { access }, _) => BindingKind::Storage { read_only: !access.contains(StorageAccess::STORE) },
+            (
+                _,
+                TypeInner::Image {
+                    dim: ImageDimension::D2,
+                    arrayed: true,
+                    class: ImageClass::Sampled { kind: ScalarKind::Float, multi: false },
+                },
+            ) => BindingKind::Texture2dArray,
+            (_, TypeInner::Sampler { comparison: false }) => BindingKind::Sampler,
             _ => BindingKind::Handle,
         };
         let array_element = match module.types[variable.ty].inner {
@@ -92,6 +123,15 @@ fn reflect(module: &naga::Module) -> Result<ShaderReflection, naga::proc::Layout
             }
             _ => None,
         };
+        let used = module
+            .entry_points
+            .iter()
+            .enumerate()
+            .any(|(index, entry)| entry.stage != ShaderStage::Compute && !info.get_entry_point(index)[handle].is_empty());
+
+        if used {
+            used_bindings.insert((binding.group, binding.binding));
+        }
 
         bindings.insert(
             (binding.group, binding.binding),
@@ -99,22 +139,201 @@ fn reflect(module: &naga::Module) -> Result<ShaderReflection, naga::proc::Layout
         );
     }
 
-    let mut fragment_outputs = Vec::new();
+    let fragment_outputs = module
+        .entry_points
+        .iter()
+        .filter(|entry| entry.stage == ShaderStage::Fragment)
+        .flat_map(|entry| outputs(module, &entry.function))
+        .map(|io| io.location)
+        .collect();
+    let vertex_inputs = module
+        .entry_points
+        .iter()
+        .filter(|entry| entry.stage == ShaderStage::Vertex)
+        .flat_map(|entry| inputs(module, &entry.function))
+        .map(|io| io.location)
+        .collect();
 
-    for entry in module.entry_points.iter().filter(|entry| entry.stage == naga::ShaderStage::Fragment) {
-        let Some(result) = &entry.function.result else { continue };
+    Ok(ShaderReflection { bindings, used_bindings, fragment_outputs, vertex_inputs })
+}
 
-        match (&result.binding, &module.types[result.ty].inner) {
-            (Some(naga::Binding::Location { location, .. }), _) => fragment_outputs.push(*location),
-            (None, TypeInner::Struct { members, .. }) => fragment_outputs.extend(members.iter().filter_map(|member| match member.binding {
-                Some(naga::Binding::Location { location, .. }) => Some(location),
-                _ => None,
-            })),
-            _ => {}
+// 入口の関数の引数・戻り値のうち、@location を持つもの（struct の中も見る）
+struct LocationIo {
+    location: u32,
+    ty: Handle<Type>,
+    binding: Binding,
+}
+
+fn location_io(module: &naga::Module, binding: Option<&Binding>, ty: Handle<Type>, out: &mut Vec<LocationIo>) {
+    match (binding, &module.types[ty].inner) {
+        (Some(binding @ Binding::Location { location, .. }), _) => out.push(LocationIo { location: *location, ty, binding: binding.clone() }),
+        (None, TypeInner::Struct { members, .. }) => {
+            for member in members {
+                location_io(module, member.binding.as_ref(), member.ty, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn inputs(module: &naga::Module, function: &naga::Function) -> Vec<LocationIo> {
+    let mut out = Vec::new();
+
+    for argument in &function.arguments {
+        location_io(module, argument.binding.as_ref(), argument.ty, &mut out);
+    }
+
+    out
+}
+
+fn outputs(module: &naga::Module, function: &naga::Function) -> Vec<LocationIo> {
+    let mut out = Vec::new();
+
+    if let Some(result) = &function.result {
+        location_io(module, result.binding.as_ref(), result.ty, &mut out);
+    }
+
+    out
+}
+
+// f32 のスカラー・ベクトル（頂点の要素・描画先の色の形）
+fn is_f32_value(module: &naga::Module, ty: Handle<Type>) -> bool {
+    match module.types[ty].inner {
+        TypeInner::Scalar(scalar) | TypeInner::Vector { scalar, .. } => scalar.kind == ScalarKind::Float && scalar.width == 4,
+        _ => false,
+    }
+}
+
+// Lonas の約束事（§11 シェーダーとの約束事）に合うかを、2D / 3D・VertexLayout に依らない範囲で調べる（register_shader）
+// 合わないシェーダーは、描く時（end_frame）にパイプラインを作れず止まるため、登録の時点で Err にする
+pub(crate) fn check_conventions(shader: &CheckedShader, bindings: &BindingConfig) -> Result<(), String> {
+    let module = &shader.module;
+    let reflection = &shader.reflection;
+    let entry = |stage: ShaderStage, name: &str| {
+        let mut entries = module.entry_points.iter().filter(|entry| entry.stage == stage);
+
+        match (entries.next(), entries.next()) {
+            (Some(entry), None) => Ok(entry),
+            (None, _) => Err(format!("@{name} の入口の関数がありません。1 つ書いてください")),
+            (Some(_), Some(_)) => Err(format!("@{name} の入口の関数が 2 つ以上あります。Lonas は入口を名前で選ばないため、1 つにしてください")),
+        }
+    };
+    let vertex = entry(ShaderStage::Vertex, "vertex")?;
+    let fragment = entry(ShaderStage::Fragment, "fragment")?;
+
+    // 頂点の要素：@location は 0〜3、型は f32 のスカラーかベクトル
+    for input in inputs(module, &vertex.function) {
+        if input.location > 3 {
+            return Err(format!("頂点シェーダーの入力 @location({}) は使えません。頂点の要素は @location(0)〜(3) です", input.location));
+        }
+        if !is_f32_value(module, input.ty) {
+            return Err(format!("頂点シェーダーの入力 @location({}) は f32 のスカラーかベクトルにしてください", input.location));
         }
     }
 
-    Ok(ShaderReflection { bindings, fragment_outputs })
+    // 描画先の色：@location(0) を f32 で書く
+    let fragment_outputs = outputs(module, &fragment.function);
+
+    match fragment_outputs.iter().find(|output| output.location == 0) {
+        Some(output) if is_f32_value(module, output.ty) => {}
+        Some(_) => return Err("フラグメントシェーダーの出力 @location(0) は f32 のベクトルにしてください".to_owned()),
+        None => return Err("フラグメントシェーダーが @location(0)（描画先の色）を書いていません".to_owned()),
+    }
+
+    // 頂点シェーダーの出力とフラグメントシェーダーの入力は、@location ごとに型と補間の指定を揃える
+    let vertex_outputs = outputs(module, &vertex.function);
+
+    for input in inputs(module, &fragment.function) {
+        let matched = vertex_outputs.iter().find(|output| output.location == input.location);
+        let same = matched.is_some_and(|output| {
+            let interpolation = |binding: &Binding| match binding {
+                Binding::Location { interpolation, sampling, .. } => (*interpolation, *sampling),
+                Binding::BuiltIn(_) => (None, None),
+            };
+
+            module.types[output.ty].inner == module.types[input.ty].inner && interpolation(&output.binding) == interpolation(&input.binding)
+        });
+
+        if !same {
+            return Err(format!(
+                "フラグメントシェーダーの入力 @location({}) が、頂点シェーダーの出力と合いません（ないか、型・補間の指定が違う）",
+                input.location,
+            ));
+        }
+    }
+
+    // バインディング：BindingConfig の位置にあるものは種類と大きさ、それ以外の場所は使わないこと
+    let slots = bindings.slots();
+    let mut places: Vec<&(u32, u32)> = reflection.bindings.keys().collect();
+    places.sort();
+
+    for &(group, binding) in places {
+        let info = reflection.bindings[&(group, binding)];
+        let Some(&(name, _)) = slots.iter().find(|(_, slot)| (slot.group, slot.binding) == (group, binding)) else {
+            if reflection.used_bindings.contains(&(group, binding)) {
+                return Err(format!("group {group}, binding {binding} は BindingConfig のどの場所でもありません"));
+            }
+            continue;
+        };
+        let read_only_array = |sizes: &[u32]| {
+            info.kind == BindingKind::Storage { read_only: true } && info.array_element.is_some_and(|element| sizes.contains(&element.size))
+        };
+        let (fits, expected) = match name {
+            "camera" | "previous_camera" => (info.kind == BindingKind::Uniform && info.size == CAMERA_SIZE, format!("var<uniform> の {CAMERA_SIZE} バイトの struct（Camera）")),
+            "instances" | "previous_instances" => (
+                read_only_array(&[INSTANCE_2D_SIZE, INSTANCE_3D_SIZE]),
+                format!("要素が {INSTANCE_2D_SIZE} バイト（Instance2D）か {INSTANCE_3D_SIZE} バイト（Instance3D）の var<storage, read> の配列"),
+            ),
+            "instance_order" => (read_only_array(&[4]), "var<storage, read> の array<u32>".to_owned()),
+            "texture_rects" => (read_only_array(&[TEXTURE_RECT_SIZE]), format!("要素が {TEXTURE_RECT_SIZE} バイト（TextureRect）の var<storage, read> の配列")),
+            "glyph_rects" => (read_only_array(&[GLYPH_RECT_SIZE]), format!("要素が {GLYPH_RECT_SIZE} バイト（GlyphRect）の var<storage, read> の配列")),
+            "uniform" => (
+                info.kind == BindingKind::Storage { read_only: true } && info.array_element.is_some(),
+                "var<storage, read> の配列".to_owned(),
+            ),
+            "atlas_texture" | "glyph_atlas_r8" | "glyph_atlas_rgba" => (info.kind == BindingKind::Texture2dArray, "texture_2d_array<f32>".to_owned()),
+            "atlas_sampler" | "glyph_sampler" => (info.kind == BindingKind::Sampler, "sampler".to_owned()),
+            _ => unreachable!("BindingConfig の場所 {name} の検査がありません"),
+        };
+
+        if !fits {
+            return Err(format!("{name}（group {group}, binding {binding}）は {expected} にしてください（lonas::wgsl::STRUCTS を使う）"));
+        }
+    }
+
+    Ok(())
+}
+
+// 2D / 3D・VertexLayout を決めた時に、そのシェーダーで描けるかを調べる（ResourceManager::shader_fits）
+// register_shader の検査に通ったシェーダーで、これにも通れば、end_frame でシェーダーの約束事による panic は起きない
+pub(crate) fn check_fits(reflection: &ShaderReflection, bindings: &BindingConfig, dimension: Dimension, layout: VertexLayout) -> Result<(), String> {
+    let (size, name) = match dimension {
+        Dimension::D2 => (INSTANCE_2D_SIZE, "Instance2D"),
+        Dimension::D3 => (INSTANCE_3D_SIZE, "Instance3D"),
+    };
+
+    for (field, slot) in [("instances", bindings.instances), ("previous_instances", bindings.previous_instances)] {
+        let element = reflection.binding(slot.group, slot.binding).and_then(|info| info.array_element);
+
+        if let Some(element) = element
+            && element.size != size
+        {
+            return Err(format!("{field} の要素が {} バイトです。{dimension:?} では {size} バイト（{name}）にしてください", element.size));
+        }
+    }
+
+    let count = match layout {
+        VertexLayout::Position => 1,
+        VertexLayout::PositionColor => 2,
+        VertexLayout::PositionColorUv => 3,
+        VertexLayout::PositionColorUvNormal => 4,
+    };
+
+    if let Some(location) = reflection.vertex_inputs.iter().find(|&&location| location >= count) {
+        return Err(format!("頂点シェーダーが @location({location}) を読みますが、VertexLayout::{layout:?} にはその要素がありません"));
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]
@@ -183,8 +402,8 @@ mod tests {
             @group(2) @binding(1) var<storage, read_write> output: array<u32>;";
         let reflection = check_wgsl(source).unwrap().reflection;
 
-        assert_eq!(reflection.binding(1, 0).unwrap().kind, BindingKind::Handle);
-        assert_eq!(reflection.binding(1, 1).unwrap().kind, BindingKind::Handle);
+        assert_eq!(reflection.binding(1, 0).unwrap().kind, BindingKind::Texture2dArray);
+        assert_eq!(reflection.binding(1, 1).unwrap().kind, BindingKind::Sampler);
         assert_eq!(reflection.binding(2, 1).unwrap().kind, BindingKind::Storage { read_only: false });
 
         let uniforms = reflection.binding(2, 0).unwrap();

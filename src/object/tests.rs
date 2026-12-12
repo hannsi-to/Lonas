@@ -1007,3 +1007,179 @@ fn draw_manager_3d_accepts_object_3d() {
     // インスタンスが 0 個なら描かない
     assert!(manager.core.draw_commands.is_empty());
 }
+
+// keep は前に end した時のまま描く。書き直さないので転送しない（§2 前のフレームのまま描く）
+#[test]
+fn keep_draws_previous_frame_without_uploading() {
+    let Some(mut gpu) = headless(sample_config()) else { return };
+    let mut resources = ResourceManager::new(ResourceConfig::for_tests());
+    let layout = VertexLayout::PositionColor;
+    let mut manager = DrawManager2D::new(&mut gpu, camera_2d(), layout);
+    let stroke = PaintType::Stroke { line_width: 2.0, joint_type: crate::object::JointType::Miter, strip: true, dash: None };
+
+    // Fill の三角形・Stroke の線・index() で書いた形と自動の形を混ぜた物
+    let mut fill = new_triangle(&gpu, MemoryUpdateType::Static);
+    let mut line = new_triangle(&gpu, MemoryUpdateType::Dynamic);
+    line.paint_type(stroke);
+    let mut mixed = new_triangle(&gpu, MemoryUpdateType::Dynamic);
+
+    gpu.begin_frame();
+    fill.begin();
+    triangle(&mut fill, 0.0);
+    fill.end(&mut manager);
+    line.begin();
+    triangle(&mut line, 2.0);
+    line.end(&mut manager);
+    mixed.begin();
+    triangle(&mut mixed, 4.0);
+    mixed.index(0).index(2).index(1);
+    mixed.begin_shape();
+    triangle(&mut mixed, 6.0);
+    mixed.end(&mut manager);
+    end_frame(&mut gpu, &mut resources, &mut manager);
+
+    let before: Vec<_> = [&fill, &line, &mixed].iter().map(|o| (o.core.handles(), o.core.index_values().to_vec(), o.core.uploaded_vertices().to_vec())).collect();
+
+    for _ in 0..3 {
+        gpu.begin_frame();
+        fill.keep(&mut manager);
+        line.keep(&mut manager);
+        mixed.keep(&mut manager);
+        assert!(manager.core.heap_requests.is_empty(), "{:?}", manager.core.heap_requests);
+        assert_eq!(manager.core.draw_commands.len(), 3);
+        end_frame(&mut gpu, &mut resources, &mut manager);
+    }
+
+    let after: Vec<_> = [&fill, &line, &mixed].iter().map(|o| (o.core.handles(), o.core.index_values().to_vec(), o.core.uploaded_vertices().to_vec())).collect();
+    assert_eq!(after, before);
+    assert_eq!(read_vertices(&gpu, gpu.heap(), &fill, layout), expected_vertices(&fill, layout));
+
+    // keep の後も、begin から書けば今までどおり差分だけを送る
+    gpu.begin_frame();
+    fill.begin();
+    triangle(&mut fill, 0.0);
+    fill.end(&mut manager);
+    assert!(manager.core.heap_requests.is_empty());
+    end_frame(&mut gpu, &mut resources, &mut manager);
+}
+
+// keep の前に変えた設定は、end と同じく反映する
+#[test]
+fn keep_applies_setting_changes() {
+    let Some(mut gpu) = headless(sample_config()) else { return };
+    let mut resources = ResourceManager::new(ResourceConfig::for_tests());
+    let mut manager = DrawManager2D::new(&mut gpu, camera_2d(), VertexLayout::PositionColor);
+    let mut object = new_triangle(&gpu, MemoryUpdateType::Dynamic);
+
+    gpu.begin_frame();
+    object.begin();
+    triangle(&mut object, 0.0);
+    object.end(&mut manager);
+    end_frame(&mut gpu, &mut resources, &mut manager);
+
+    gpu.begin_frame();
+    object.add_instance(Instance2D::default());
+    object.blend(crate::config::Blend::Alpha);
+    object.keep(&mut manager);
+    assert!(writes(&manager, SpaceKind::Vertex(VertexLayout::PositionColor)).is_empty());
+    assert!(writes(&manager, SpaceKind::Index).is_empty());
+    assert!(!manager.core.heap_requests.is_empty());
+    assert_eq!(manager.core.draw_commands[0].instance_count, 2);
+    assert_eq!(manager.core.draw_commands[0].settings.blend, crate::config::Blend::Alpha);
+    end_frame(&mut gpu, &mut resources, &mut manager);
+}
+
+// keep は GC に使っていると伝える。回収された後の keep は、確保し直してすべてを送る（§6 回収の通知）
+#[test]
+fn keep_prevents_collection_and_reuploads_after_it() {
+    let mut config = sample_config();
+    config.gc_unused_frames = 2;
+
+    let Some(mut gpu) = headless(config) else { return };
+    let mut resources = ResourceManager::new(ResourceConfig::for_tests());
+    let layout = VertexLayout::PositionColor;
+    let mut manager = DrawManager2D::new(&mut gpu, camera_2d(), layout);
+    let mut object = new_triangle(&gpu, MemoryUpdateType::Static);
+
+    gpu.begin_frame();
+    object.begin();
+    triangle(&mut object, 0.0);
+    object.end(&mut manager);
+    end_frame(&mut gpu, &mut resources, &mut manager);
+    let first = object.core.handles().unwrap();
+
+    // gc_unused_frames を超えて keep だけを呼んでも回収されない
+    for _ in 0..5 {
+        gpu.begin_frame();
+        object.keep(&mut manager);
+        end_frame(&mut gpu, &mut resources, &mut manager);
+    }
+    assert_eq!(object.core.handles().unwrap(), first);
+
+    // 呼ばないフレームが続くと回収され、次の keep で確保し直してすべてを送る
+    for _ in 0..2 {
+        gpu.begin_frame();
+        end_frame(&mut gpu, &mut resources, &mut manager);
+    }
+
+    gpu.begin_frame();
+    object.keep(&mut manager);
+    let allocations = manager.core.heap_requests.iter().filter(|r| matches!(r, HeapRequest::Allocate { .. })).count();
+    assert_eq!(allocations, 3);
+    assert_ne!(object.core.handles().unwrap(), first);
+    end_frame(&mut gpu, &mut resources, &mut manager);
+    assert_eq!(read_vertices(&gpu, gpu.heap(), &object, layout), expected_vertices(&object, layout));
+}
+
+#[test]
+fn keep_misuse_panics() {
+    let Some(mut gpu) = headless(sample_config()) else { return };
+    let mut resources = ResourceManager::new(ResourceConfig::for_tests());
+    let mut manager = DrawManager2D::new(&mut gpu, camera_2d(), VertexLayout::PositionColor);
+    let mut other_manager = DrawManager2D::new(&mut gpu, camera_2d(), VertexLayout::PositionColor);
+
+    // フレーム外
+    let mut object = new_triangle(&gpu, MemoryUpdateType::Dynamic);
+    assert!(panic_message(|| { object.keep(&mut manager); }).contains("フレーム外"));
+
+    gpu.begin_frame();
+
+    // begin を呼んだフレームに keep
+    let mut object = new_triangle(&gpu, MemoryUpdateType::Dynamic);
+    object.begin();
+    assert!(panic_message(|| { object.keep(&mut manager); }).contains("begin を呼んだ Object の keep"));
+
+    // 1 フレームに 2 回 keep
+    let mut object = new_triangle(&gpu, MemoryUpdateType::Dynamic);
+    object.keep(&mut manager);
+    assert!(panic_message(|| { object.keep(&mut manager); }).contains("begin を呼んだ Object の keep"));
+
+    // 初回とは別の DrawManager に keep
+    let mut moved = new_triangle(&gpu, MemoryUpdateType::Dynamic);
+    moved.begin();
+    triangle(&mut moved, 0.0);
+    moved.end(&mut manager);
+
+    // begin だけして end しなかったフレームの後に keep
+    let mut unfinished = new_triangle(&gpu, MemoryUpdateType::Dynamic);
+    unfinished.begin();
+    triangle(&mut unfinished, 0.0);
+    end_frame(&mut gpu, &mut resources, &mut manager);
+
+    gpu.begin_frame();
+    assert!(panic_message(|| { moved.keep(&mut other_manager); }).contains("別の DrawManager に渡されました"));
+    assert!(panic_message(|| { unfinished.keep(&mut manager); }).contains("end を呼ばなかった Object の keep"));
+}
+
+// ResourceConfig::bindings は LonasConfig::bindings と同じ値にする（§11 ResourceManager）
+#[test]
+fn end_frame_rejects_different_resource_bindings() {
+    let Some(mut gpu) = headless(sample_config()) else { return };
+    let mut config = ResourceConfig::for_tests();
+    config.bindings.uniform.binding += 10;
+    let mut resources = ResourceManager::new(config);
+    let mut manager = DrawManager2D::new(&mut gpu, camera_2d(), VertexLayout::PositionColor);
+
+    gpu.begin_frame();
+    assert!(panic_message(|| end_frame(&mut gpu, &mut resources, &mut manager)).contains("ResourceConfig::bindings"));
+}

@@ -95,7 +95,7 @@ fn lonas_glyph_msdf(atlas: texture_2d_array<f32>, atlas_sampler: sampler, rect: 
 }
 "#;
 
-// text_shader が作るシェーダーの次元（§13 シェーダー）
+// シェーダーを使う次元。text_shader が作るシェーダーの次元（§13 シェーダー）と、ResourceManager::shader_fits（§11 シェーダーとの約束事）に使う
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Dimension {
     D2,

@@ -35,6 +35,8 @@ object.index(1);
 object.index(2);
 object.end(&mut draw_manager_2d);
 
+other.keep(&mut draw_manager_2d); // 書き直さない Object* は、前に end した時のまま描く（§2 前のフレームのまま描く）
+
 gpu.end_frame(&mut resource_manager, &[
     SurfaceDraw { surface: main_surface, clear_color: Some(color), views: &[DrawView::new(&draw_manager_3d), DrawView::new(&draw_manager_2d)] },
 ], &mut [&mut draw_manager_3d, &mut draw_manager_2d])?; // デバイスが失われたら Err（§12 デバイスの喪失）
@@ -128,6 +130,30 @@ rock.end(&mut dm3d);  // そのフレームで begin していなければ panic
 - `begin` は引数を取らないが、受け取ったフレーム番号で判定できる
 - 却下案：`Object2D::new()` を引数なしにし、フラグだけで判定する（「`begin` だけして `end` しなかった」次のフレームの `begin` が 2 回目と区別できず、§2 の表どおりに判定できない）
 - 動かない物体でも毎フレーム頂点を書く。書いた値は前フレームの値と比べるだけで、変わらなければ転送しない（§1）
+
+### 前のフレームのまま描く：keep
+
+**決定：`Object2D::keep(&mut DrawManager2D)` / `Object3D::keep(&mut DrawManager3D)` で、頂点・インデックス・形の区切りを書き直さずに、このフレームも前に `end` した時のまま描く。**（Aevon の 04d の D-1。書き直さなかった物を描くため）
+
+```rust
+rock.keep(&mut dm3d);   // begin → 前と同じ値を書く → end と同じ
+```
+
+- `begin` と `end` を続けて呼び、前に `end` した時と同じ値を書いたのと同じ扱い。値は変わらないため、頂点・インデックスは転送しない。描画コマンドは積む
+- **GC には使っていると伝える**（`end` と同じ、§6 解放）。`keep` だけを続けても回収されない。回収された後の `keep` は、`end` と同じく確保し直し、CPU 側の写し（§4）からすべてを転送する
+- 設定（`shader`・`texture`・`uniform`・インスタンス・`blend` など）を前の `end` の後に変えていれば、`end` と同じく反映する（§2 end 時の更新条件）。`keep` が書き直さないのは頂点・インデックス・形の区切りだけ
+- 中で `end` を呼ぶため、`end` の panic（`memory_update_type` を呼んでいない・初回とは別の `DrawManager*` など）はそのまま起きる
+- begin / end の対応の表に足す：
+
+| 呼び方 | 扱い |
+|---|---|
+| そのフレームで `begin` を呼んだ後（`end` の前でも後でも）に `keep` | **panic**。1 フレームに `begin` / `keep` のどちらか 1 回 |
+| 同じ `Object*` を 1 フレームに 2 回 `keep` | 2 回目で **panic**（上と同じ） |
+| `begin` だけして `end` しなかったフレームの後に `keep` | **panic**。`vertex*` は写しとその場で比べて書き込むため、書きかけの値が写しに混ざっていて前のまま描けない。`begin` から書き直して `end` する |
+| 一度も `end` していない `Object*` を `keep` | 何も書かずに `end` したのと同じ（頂点がないため描かない） |
+
+- 却下案：`begin` の後に何も書かずに `end` したら前のまま描く（頂点を全部消す今の動きと区別できない）
+- 却下案：前のフレームの頂点を `Object*` の外に写して書き直す（同じ値を書くのと同じ比較と、CPU の写しの複製が要る）
 
 ### Object* の識別子
 
@@ -673,7 +699,7 @@ struct Block {
 
 **決定：一定フレーム `end` されなかった `Object*` の領域を回収する。**
 
-- 捨てずに使わなくなった `Object*`（`end` を呼ばなくなっただけ）の領域を取り戻すため。`GpuContext` が各領域の最終 `end` フレームを記録し、`end_frame` で期限切れの領域を回収する
+- 捨てずに使わなくなった `Object*`（`end` を呼ばなくなっただけ）の領域を取り戻すため。`keep`（§2 前のフレームのまま描く）も `end` と同じく使っているに数える。`GpuContext` が各領域の最終 `end` フレームを記録し、`end_frame` で期限切れの領域を回収する
 - 回収までのフレーム数は `LonasConfig` で指定する（§3）
 - 回収された `Object*` が再び `end` された場合は、初回と同じく領域を確保し直す
 - 回収は `Object*` 単位で行い、その `Object*` の頂点 / インデックス / インスタンスの領域と uniform の要素をまとめて回収する
@@ -1590,15 +1616,21 @@ Matrix4f::from_trs(translation: Vector3f, rotation: Quaternion, scale: Vector3f)
 
 ```rust
 // 決定：ResourceManager は GpuContext とは別の型としてユーザーが持つ。GPU にはアクセスしない
-let mut resource_manager = ResourceManager::new(ResourceConfig { text: TextConfig { /* §13 CPU 側の設定 */ } });
-let shader_id: ShaderId = resource_manager.register_shader(wgsl_source)?;          // naga で検査し、エラーなら Err
+let mut resource_manager = ResourceManager::new(ResourceConfig {
+    bindings: config.bindings,             // LonasConfig::bindings と同じ値（下の「つなぐ場所の番号」）
+    text: TextConfig { /* §13 CPU 側の設定 */ },
+});
+let shader_id: ShaderId = resource_manager.register_shader(wgsl_source)?;          // naga で検査し、約束事（§11 シェーダーとの約束事）も調べる。合わなければ Err
 let texture_id: TextureId = resource_manager.register_texture(encoded_bytes)?;     // PNG / JPEG など
 let texture_id: TextureId = resource_manager.register_texture_rgba(width, height, &rgba_bytes)?; // RGBA の生データ
+resource_manager.update_texture_rgba(texture_id, &rgba_bytes)?;  // 同じ大きさで中身だけ替える。大きさが合わなければ Err（§11 画像の形式）
 resource_manager.unregister_shader(shader_id);
 resource_manager.unregister_texture(texture_id);
 resource_manager.is_shader_valid(shader_id);  // 登録解除済み・別の ResourceManager の ID なら false
 resource_manager.is_texture_valid(texture_id);
 let (width, height) = resource_manager.texture_size(texture_id); // 登録したテクスチャの大きさ（ピクセル）
+resource_manager.shader_uniform_size(shader_id);  // Option<u32>。uniform の配列の要素の大きさ。配列がなければ None（§11 uniform の型の検査）
+resource_manager.shader_fits(shader_id, Dimension::D2, VertexLayout::PositionColorUv)?; // 2D / 3D・頂点の形に合うか（§11 シェーダーとの約束事）
 
 object.shader(shader_id);
 
@@ -1611,8 +1643,9 @@ gpu.end_frame(&mut resource_manager, &mut [ /* SurfaceDraw ... */ ])?;
 
 | | `ResourceManager`（CPU のみ） | `GpuContext`（`end_frame` 内） |
 |---|---|---|
-| シェーダー | ID の発行、WGSL の保持、**naga で WGSL を検査**して `Result` を返す | 未作成のものから `create_shader_module` で作る |
+| シェーダー | ID の発行、WGSL の保持、**naga で WGSL と約束事を検査**して `Result` を返す | 未作成のものから `create_shader_module` で作る |
 | テクスチャ | ID の発行、画像の読み込み（RGBA への変換） | アトラス上の配置を決め、ピクセルを `write_texture` で転送し、ミップマップを作る。転送後、`ResourceManager` 側の画像のデータは捨てる |
+| 中身の差し替え | 大きさを確かめ、新しい画像を持って書き直しの要求を積む | 同じ配置に転送し直し、ミップマップを作り直す。配置と `texture_rects` の表は変えない |
 | 解除 | ID を無効にし、解除の要求を積む | GPU 上の実体を破棄し、その ID を使うパイプラインのキャッシュを捨てる |
 
 - `ResourceManager` は登録・解除の要求を溜めておき、`end_frame(&mut resource_manager, ...)` で `GpuContext` が取り出して反映する。そのため引数は `&mut`
@@ -1628,6 +1661,14 @@ gpu.end_frame(&mut resource_manager, &mut [ /* SurfaceDraw ... */ ])?;
 
 - `ShaderId` / `TextureId` は **発行元の `ResourceManager` の識別子・番号・世代** を持つ。番号を再利用しても、世代が違えば古い ID と区別できる
 - 別の `ResourceManager` の ID が使われた場合は `end_frame` で **panic**（`CameraId` と同じ方式、§5）
+
+#### つなぐ場所の番号
+
+**決定：`ResourceConfig` に `bindings: BindingConfig` を持たせ、`LonasConfig::bindings` と同じ値を渡す。違えば `end_frame` で panic（誤用）。**
+
+- `register_shader` で約束事（つなぐ場所、下の「シェーダーとの約束事」）を調べることと、`shader_uniform_size` に要る。`ResourceManager` は `GpuContext` を知らない（上の「GPU との分担」）ため、番号を自分で持つ
+- 却下案：`register_shader(src, &bindings)` のように毎回渡す（呼ぶ側の手間が増え、違う値を渡しても気づけない）
+- 却下案：`ResourceManager::new(&gpu)` で受け取る（`GpuContext` より先に作れなくなる。上の却下案と同じ）
 
 #### 登録解除
 
@@ -1647,6 +1688,14 @@ gpu.end_frame(&mut resource_manager, &mut [ /* SurfaceDraw ... */ ])?;
 - `register_texture(bytes)`：`image` クレートで読み込む。`image` クレートは Cargo の feature で外せるようにする（外した場合は `register_texture_rgba` のみ）
 - `register_texture_rgba(width, height, bytes)`：RGBA 各 8 ビット。`bytes.len() != width * height * 4` なら panic（誤用）
 - 読み込みに失敗した場合は `Err`
+
+**決定：`update_texture_rgba(id, bytes)` で、登録した大きさのまま中身だけを替える。**（Aevon の 04d の D-4。`UpdateTexture` のため）
+
+- `bytes.len()` が登録した大きさ（幅 × 高さ × 4）と違えば `Err(TextureSizeMismatch)` で、何も変えない。`register_texture_rgba` と違い `Err` にするのは、大きさが使う側の入力（スクリプトなど）から来るため
+- `TextureId` もアトラス上の配置も変わらない。`texture()` で指している `Object*` は書き直さずに、次の `end_frame` から新しい中身で描く
+- 反映は次の `end_frame`（登録と同じ）。GPU に置く前に替えた場合は、登録の時に新しい中身を置く。同じフレームに何度替えても書き直しは 1 回で、最後に渡した中身を使う
+- 解除済みの ID・別の `ResourceManager` の ID は panic（`texture_size` と同じ）。替えた後、反映の前に解除したら、書き直しも取り消す
+- 却下案：大きさを変えられるようにする（アトラスの配置をし直すことになり、解除して登録し直すのと同じ）
 
 ### TextureAtlas
 
@@ -1819,6 +1868,12 @@ let u = uniforms[inst.uniform_index];
 - シェーダーの `BindingConfig::uniform` の位置に変数がない、または `var<storage, read>` の配列でないのに `uniform()` を呼んだ場合は `end_frame` で **panic**（段階 7 の実装）
 - シェーダーを変えた場合（`shader()`）、uniform の要素を新しいシェーダーの配列に割り当て直す（§2 end 時の更新条件）。大きさが違えば上記と同じく panic
 
+**決定：`ResourceManager::shader_uniform_size(ShaderId) -> Option<u32>` で、uniform の配列の要素の大きさ（バイト）を読める。配列がなければ `None`。**（Aevon の 05-review の 5-3）
+
+- 上の panic を、使う側が `uniform()` / `shader()` の前に避けられるようにする。`end_frame` と同じく 4 バイトの倍数に切り上げて比べればよい
+- 値は naga で求めた要素の型の大きさ（`vec3` の境界の詰め物を含む）。間隔（stride）ではない
+- 解除済みの ID・別の `ResourceManager` の ID は panic
+
 ### バインドグループ・バインディング番号
 
 **決定：シェーダーに公開するバインドグループ・バインディング番号（カメラ / インスタンス / インスタンス番号のリスト / テクスチャ / uniform）は `LonasConfig` で指定する。**ユーザーが書くシェーダー（§10）と番号を合わせるため。
@@ -1872,6 +1927,28 @@ let shader = resource_manager.register_shader(&src)?;
 - **決定：`end_frame` でシェーダーを作るとき、naga で各バインディングの型の大きさを検査し、下記と合わなければ panic する。**`BindingConfig` の位置にある変数の型（`instances` の配列の要素、`camera` の struct など）の大きさを見る。書き間違いを、表示が崩れる前に見つけられる
 - 却下案：DESIGN.md に並び方を書くだけにする（ユーザーが struct を書き間違えても表示が崩れるだけで、原因が分かりにくい）
 - 却下案：`register_shader` が自動で先頭につなげる（ユーザーの WGSL だけを読んでも定義の場所が分からず、naga のエラーの行番号もずれる。ユーザーが同じ名前を使うと衝突する）
+
+**決定：約束事のうち、2D / 3D・`VertexLayout` に依らない所は `register_shader` でも調べ、合わなければ `Err(InvalidShader)` にする。**（Aevon の 04d の D-4。合わないシェーダーが描く時に止まらないように）
+
+| 調べること | 合わない時に `end_frame` で起きること |
+|---|---|
+| `@vertex` と `@fragment` の入口の関数が 1 つずつ（`@compute` はあってもよい） | パイプラインを入口の名前を指定せずに作るため、作れずに止まる |
+| 頂点シェーダーの入力の `@location` が 0〜3 で、型が `f32` のスカラーかベクトル（下の「頂点」） | 同上 |
+| フラグメントシェーダーが `@location(0)` を `f32` のベクトルで書く | 同上 |
+| フラグメントシェーダーの `@location` の入力が、頂点シェーダーの同じ `@location` の出力と型・補間の指定まで同じ | 同上 |
+| `BindingConfig` の位置にある変数の種類と大きさ（`camera` は 224 バイトの `var<uniform>`、`instances` は要素が 48 か 96 バイトの `var<storage, read>` の配列、`uniform` は `var<storage, read>` の配列、テクスチャは `texture_2d_array<f32>`、サンプラーは比較しない `sampler` など） | 上の大きさの検査の panic か、パイプラインを作れずに止まる |
+| `BindingConfig` のどこでもない場所の変数を、入口の関数が使っていない（使わない宣言はよい） | パイプラインのレイアウトにないため、作れずに止まる |
+
+- `end_frame` の大きさの検査（上）はそのまま残す。`ResourceConfig::bindings` と `LonasConfig::bindings` が同じ（§11 つなぐ場所の番号）なら、`register_shader` に通ったシェーダーはここで止まらない
+- `lonas::wgsl::text_shader` の作るシェーダーは、どの描き方・次元でも通る
+
+**決定：2D / 3D・`VertexLayout` に依る所は、`ResourceManager::shader_fits(ShaderId, Dimension, VertexLayout) -> Result<(), LonasError>` で調べる。合わなければ `Err(IncompatibleShader)`。**
+
+- 登録の時には、そのシェーダーをどの `DrawManager*` の `Object*` に使うかが分からないため、使う側が `shader()` の前に呼ぶ
+- 調べること：`instances` / `previous_instances` の要素の大きさが `Dimension` に合う（2D は 48、3D は 96 バイト）・頂点シェーダーが読む `@location` が `VertexLayout` にある
+- `register_shader` と `shader_fits` の両方に通れば、シェーダーの約束事による `end_frame` の panic は起きない（uniform の大きさは `shader_uniform_size` で別に確かめる）
+- `Dimension` は `lonas::wgsl::Dimension`（`text_shader` と同じ型）
+- 却下案：`register_shader_2d` のように次元ごとに登録する（`VertexLayout` まで分けると組が多い。1 つのシェーダーを 2D と 3D で使えなくなる）
 
 #### インスタンス
 
@@ -2016,7 +2093,9 @@ pub enum LonasError {
     UnsupportedPresentMode(PresentMode),  // §8
     LimitExceeded { limit: &'static str, requested: u64, max: u64 }, // アトラスの大きさ・レイヤー数など
     // 登録時の入力（§11 ResourceManager）
-    InvalidShader { message: String },  // naga の検査結果
+    InvalidShader { message: String },  // naga の検査結果と、約束事の検査（§11 シェーダーとの約束事）
+    IncompatibleShader { message: String },  // shader_fits：2D / 3D・VertexLayout に合わない
+    TextureSizeMismatch { width: u32, height: u32, len: usize }, // update_texture_rgba の長さが登録した大きさと違う
     ImageDecode(image::ImageError),     // image の feature が有効な場合のみ
     InvalidFont,                        // フォントとして読めない（§13 フォントの登録。text の feature が有効な場合のみ）
 }
@@ -2431,6 +2510,7 @@ resource_manager.unregister_font(font_id);
 
 ```rust
 let mut resource_manager = ResourceManager::new(ResourceConfig {
+    bindings: config.bindings,                // §11 つなぐ場所の番号
     text: TextConfig {
         sdf_em_size: 48,                      // Sdf / Msdf を作るときの 1 em の大きさ（画素）
         sdf_range: 8.0,                       // Sdf / Msdf の距離の幅（画素）。太字・縁取りで太らせられる量の上限になる
@@ -2442,7 +2522,7 @@ let mut resource_manager = ResourceManager::new(ResourceConfig {
 
 - グリフの画素・三角形化は `ResourceManager` が CPU で行う（上記）。`LonasConfig` は `GpuContext::new` にしか渡らないため、`ResourceManager` が要る値はこちらで受け取る。最初の `end_frame` より前（読み込みの間の `prepare_glyphs` など）でも使える
 - GPU 側の設定（アトラスの大きさ・レイヤー・余白）は `LonasConfig::glyph_atlas` に残す。`ResourceManager` はアトラスの設定を知らない（§11 GPU との分担）
-- `LonasConfig` と同じく既定値を設けない（§3）。`text` feature を外した場合、`ResourceConfig` に `text` の項目はない
+- `LonasConfig` と同じく既定値を設けない（§3）。`text` feature を外した場合、`ResourceConfig` に `text` の項目はない（`bindings` だけになる）
 - 値の検査（`ResourceManager::new`、不正なら panic）：`sdf_em_size` が 0、`sdf_range` が 0 以下か有限でない、`max_new_glyphs_per_frame` が `Some(0)`
 - `TextStyle` の値の検査（`layout_text`、不正なら panic）：`families` が空、`size` が 0 以下か有限でない、`max_width` が `Some` で 0 以下か有限でない、`LineHeight` の値が 0 以下か有限でない、`letter_spacing`・`bold_weight`・`outline_width` が有限でない、登録解除済み・別の `ResourceManager` の `FontId`
 - 却下案：`set_text_config` を足し、`new()` は変えない。呼び忘れが実行時まで分からない

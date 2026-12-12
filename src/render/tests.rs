@@ -635,6 +635,61 @@ fn textured_sprite_and_missing_texture() {
     assert_color(pixel(&pixels, 48, 48), [255, 0, 255], "テクスチャ未指定");
 }
 
+// update_texture_rgba：同じ場所に新しい中身を書き、次の end_frame から新しい中身で描く
+#[test]
+fn updated_texture_is_drawn_with_new_contents() {
+    let Some(mut scene) = scene(SHADER_TEXTURED) else { return };
+    let mut manager = manager_uv(&mut scene);
+    let texture = scene.resources.register_texture_rgba(2, 2, &QUADRANTS).unwrap();
+    let other = scene.resources.register_texture_rgba(2, 2, &QUADRANTS).unwrap();
+    let mut sprite = textured_square(&scene, Vector2f::ZERO);
+    let mut neighbor = textured_square(&scene, Vector2f::new(32.0, 32.0));
+    sprite.texture(texture);
+    neighbor.texture(other);
+    draw_textured(&mut scene, &mut manager, &mut [&mut sprite, &mut neighbor]);
+    let placement = scene.gpu.renderer().atlas().placement(texture.slot());
+
+    // 4 つの色を逆の順に
+    let reversed: Vec<u8> = QUADRANTS.chunks(4).rev().flatten().copied().collect();
+    scene.resources.update_texture_rgba(texture, &reversed).unwrap();
+    assert!(scene.resources.update_texture_rgba(texture, &[0; 4]).is_err());
+    let pixels = draw_textured(&mut scene, &mut manager, &mut [&mut sprite, &mut neighbor]);
+
+    assert_eq!(scene.gpu.renderer().atlas().placement(texture.slot()), placement);
+    assert_color(pixel(&pixels, 8, 8), [255, 255, 255], "替えた後の左上");
+    assert_color(pixel(&pixels, 24, 8), [0, 0, 255], "替えた後の右上");
+    assert_color(pixel(&pixels, 8, 24), [0, 255, 0], "替えた後の左下");
+    assert_color(pixel(&pixels, 24, 24), [255, 0, 0], "替えた後の右下");
+    // 隣のテクスチャはそのまま
+    assert_color(pixel(&pixels, 40, 40), [255, 0, 0], "隣の左上");
+    assert_color(pixel(&pixels, 56, 56), [255, 255, 255], "隣の右下");
+}
+
+// keep したフレームも、前に end した時と同じ画素になる（§2 前のフレームのまま描く）
+#[test]
+fn kept_object_is_drawn_as_before() {
+    let Some(mut scene) = scene(SHADER_2D) else { return };
+    let mut manager = DrawManager2D::new(&mut scene.gpu, Camera2D { position: Vector2f::ZERO, rotation: 0.0, zoom: 1.0 }, VertexLayout::PositionColor);
+    let mut object = square_object_2d(&scene, Color::new(1.0, 0.0, 0.0, 1.0), Vector2f::new(8.0, 8.0));
+    let before = draw_2d(&mut scene, &mut manager, &mut [&mut object], 16.0);
+
+    for _ in 0..2 {
+        scene.gpu.begin_frame();
+        object.keep(&mut manager);
+        scene.gpu.end_frame(&mut scene.resources, &[SurfaceDraw {
+            surface: scene.surface,
+            clear_color: Some(Color::BLACK),
+            views: &[DrawView::new(&manager)],
+        }], &mut [&mut manager])
+        .unwrap();
+
+        assert!(scene.gpu.read_pixels(scene.surface) == before);
+    }
+
+    assert_color(pixel(&before, 16, 16), [255, 0, 0], "四角の中");
+    assert_color(pixel(&before, 40, 40), [0, 0, 0], "四角の外");
+}
+
 #[test]
 fn atlas_grows_layers_and_keeps_contents() {
     let mut config = test_config();

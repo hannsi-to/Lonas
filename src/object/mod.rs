@@ -47,6 +47,15 @@ macro_rules! object_common {
                 self
             }
 
+            // 頂点・インデックス・形の区切りを書き直さずに、このフレームも前に end した時のまま描く（§2 前のフレームのまま描く）
+            // begin と end を続けて呼び、前と同じ値を書いたのと同じ。転送はせず、GC には使っていると伝える
+            // 設定（shader・uniform・インスタンスなど）を前の end の後に変えていれば、end と同じくそれは反映する
+            // begin / end と同じく 1 フレームに 1 回。begin を呼んだフレームに呼ぶと panic
+            pub fn keep(&mut self, draw_manager: &mut $draw_manager) -> &mut Self {
+                self.core.begin_keep();
+                self.end(draw_manager)
+            }
+
             // ---- 高頻度ではないが、描画中でも呼ばれる関数群（§1）----
 
             pub fn camera(&mut self, id: CameraId) -> &mut Self {
