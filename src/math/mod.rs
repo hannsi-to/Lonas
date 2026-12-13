@@ -2,10 +2,12 @@
 
 mod matrix;
 mod quaternion;
+mod rect;
 mod vector;
 
 pub use matrix::Matrix4f;
 pub use quaternion::Quaternion;
+pub use rect::{Rect, RoundedRect};
 pub use vector::{Vector2f, Vector3f, Vector4f};
 
 #[cfg(test)]

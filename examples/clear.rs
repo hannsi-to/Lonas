@@ -58,6 +58,7 @@ impl ApplicationHandler for App {
                     surface: state.surface,
                     clear_color: Some(color),
                     views: &[],
+                    masks: &[],
                 }], &mut [])
                 .expect("GPU のデバイスが失われました"); // 作り直す例は test1.rs（§12 デバイスの喪失）
 

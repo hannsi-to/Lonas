@@ -6,9 +6,9 @@ use crate::config::tests::sample_config;
 use crate::config::{Blend, CullMode};
 use crate::draw::{Camera2D, Camera3D, DrawManager2D, DrawManager3D, ProjectionMode};
 use crate::draw::DrawView;
-use crate::gpu::{GpuContext, SurfaceDraw, SurfaceId};
+use crate::gpu::{GpuContext, MaskDraw, MaskTargetId, SurfaceDraw, SurfaceId};
 use crate::instance::{Instance2D, Instance3D, Visibility};
-use crate::math::{Matrix4f, Quaternion, Vector2f, Vector3f};
+use crate::math::{Matrix4f, Quaternion, Rect, RoundedRect, Vector2f, Vector3f};
 use crate::memory::MemoryUpdateType;
 use crate::object::{Dash, JointType, Object2D, Object3D, PaintType};
 use crate::resource::{ResourceConfig, ResourceManager, ShaderId};
@@ -66,6 +66,11 @@ fn test_config() -> crate::config::LonasConfig {
     config
 }
 
+// test_config と同じ texture_atlas の ResourceConfig
+fn resource_config() -> ResourceConfig {
+    ResourceConfig { texture_atlas: test_config().texture_atlas, ..ResourceConfig::for_tests() }
+}
+
 fn scene(shader: &str) -> Option<Scene> {
     let mut gpu = match GpuContext::new_headless(test_config()) {
         Ok(gpu) => gpu,
@@ -75,7 +80,7 @@ fn scene(shader: &str) -> Option<Scene> {
         }
     };
     let surface = gpu.add_offscreen(SIZE, SIZE);
-    let mut resources = ResourceManager::new(ResourceConfig::for_tests());
+    let mut resources = ResourceManager::new(resource_config());
     let shader = resources.register_shader(&format!("{STRUCTS}{shader}")).unwrap();
 
     Some(Scene { gpu, surface, resources, shader })
@@ -118,6 +123,7 @@ fn draw_2d(scene: &mut Scene, manager: &mut DrawManager2D, objects: &mut [&mut O
         surface: scene.surface,
         clear_color: Some(Color::BLACK),
         views: &[DrawView::new(&*manager)],
+        masks: &[],
     }], &mut [manager])
     .unwrap();
 
@@ -145,6 +151,7 @@ fn draw_stroke(scene: &mut Scene, joint_type: JointType, dash: Option<Dash>) -> 
         surface: scene.surface,
         clear_color: Some(Color::BLACK),
         views: &[DrawView::new(&manager)],
+        masks: &[],
     }], &mut [&mut manager])
     .unwrap();
 
@@ -206,6 +213,7 @@ fn draw_two_squares(scene: &mut Scene) -> Vec<[u8; 4]> {
         surface: scene.surface,
         clear_color: Some(Color::BLACK),
         views: &[DrawView::new(&manager)],
+        masks: &[],
     }], &mut [&mut manager])
     .unwrap();
 
@@ -246,6 +254,7 @@ fn index_shape_and_fill_shape_are_both_drawn() {
         surface: scene.surface,
         clear_color: Some(Color::BLACK),
         views: &[DrawView::new(&manager)],
+        masks: &[],
     }], &mut [&mut manager])
     .unwrap();
     let pixels = scene.gpu.read_pixels(scene.surface);
@@ -280,6 +289,7 @@ fn stroke_object_draws_index_shape_and_line_shape() {
         surface: scene.surface,
         clear_color: Some(Color::BLACK),
         views: &[DrawView::new(&manager)],
+        masks: &[],
     }], &mut [&mut manager])
     .unwrap();
     let pixels = scene.gpu.read_pixels(scene.surface);
@@ -313,6 +323,7 @@ fn draw_with_hole(scene: &mut Scene, paint_type: PaintType) -> Vec<[u8; 4]> {
         surface: scene.surface,
         clear_color: Some(Color::BLACK),
         views: &[DrawView::new(&manager)],
+        masks: &[],
     }], &mut [&mut manager])
     .unwrap();
 
@@ -482,6 +493,7 @@ fn draw_3d(scene: &mut Scene, manager: &mut DrawManager3D, objects: &mut [&mut O
         surface: scene.surface,
         clear_color: Some(Color::BLACK),
         views: &[DrawView::new(&*manager)],
+        masks: &[],
     }], &mut [manager])
     .unwrap();
 
@@ -603,6 +615,7 @@ fn draw_textured(scene: &mut Scene, manager: &mut DrawManager2D, objects: &mut [
         surface: scene.surface,
         clear_color: Some(Color::BLACK),
         views: &[DrawView::new(&*manager)],
+        masks: &[],
     }], &mut [manager])
     .unwrap();
 
@@ -680,6 +693,7 @@ fn kept_object_is_drawn_as_before() {
             surface: scene.surface,
             clear_color: Some(Color::BLACK),
             views: &[DrawView::new(&manager)],
+            masks: &[],
         }], &mut [&mut manager])
         .unwrap();
 
@@ -698,10 +712,11 @@ fn atlas_grows_layers_and_keeps_contents() {
     config.texture_atlas.mip_level_count = 1;
     config.texture_atlas.initial_layers = 1;
     config.texture_atlas.max_layers = 4;
+    let texture_atlas = config.texture_atlas;
 
     let Ok(mut gpu) = GpuContext::new_headless(config) else { return };
     let surface = gpu.add_offscreen(SIZE, SIZE);
-    let mut resources = ResourceManager::new(ResourceConfig::for_tests());
+    let mut resources = ResourceManager::new(ResourceConfig { texture_atlas, ..ResourceConfig::for_tests() });
     let shader = resources.register_shader(&format!("{STRUCTS}{SHADER_TEXTURED}")).unwrap();
     let mut scene = Scene { gpu, surface, resources, shader };
     let mut manager = manager_uv(&mut scene);
@@ -721,6 +736,61 @@ fn atlas_grows_layers_and_keeps_contents() {
     // レイヤーを増やすときにコピーしたため、最初のテクスチャもそのまま
     assert_color(pixel(&pixels, 8, 8), [255, 0, 0], "コピー後の左上");
     assert_color(pixel(&pixels, 24, 24), [255, 255, 255], "コピー後の右下");
+}
+
+#[test]
+fn full_atlas_is_error_and_freed_space_is_reused() {
+    let mut config = test_config();
+    config.texture_atlas.size = 64;
+    config.texture_atlas.padding = 0;
+    config.texture_atlas.mip_level_count = 1;
+    config.texture_atlas.initial_layers = 1;
+    config.texture_atlas.max_layers = 2;
+    let texture_atlas = config.texture_atlas;
+
+    let Ok(mut gpu) = GpuContext::new_headless(config) else { return };
+    let surface = gpu.add_offscreen(SIZE, SIZE);
+    let mut resources = ResourceManager::new(ResourceConfig { texture_atlas, ..ResourceConfig::for_tests() });
+    let shader = resources.register_shader(&format!("{STRUCTS}{SHADER_TEXTURED}")).unwrap();
+    let mut scene = Scene { gpu, surface, resources, shader };
+    let mut manager = manager_uv(&mut scene);
+
+    // 1 レイヤーに 48×48 は 1 つ（番号 0 の 1 画素の隣には入らない）。2 レイヤーで満ちる
+    let big = vec![255; 48 * 48 * 4];
+    let first = scene.resources.register_texture_rgba(48, 48, &big).unwrap();
+    scene.resources.register_texture_rgba(48, 48, &big).unwrap();
+    assert!(matches!(
+        scene.resources.register_texture_rgba(48, 48, &big),
+        Err(crate::error::LonasError::TextureAtlasFull { width: 48, height: 48 }),
+    ));
+
+    // 1 レイヤーより大きい画像
+    assert!(matches!(
+        scene.resources.register_texture_rgba(65, 1, &vec![0; 65 * 4]),
+        Err(crate::error::LonasError::TextureTooLarge { width: 65, height: 1, max: 64 }),
+    ));
+
+    // 解除した場所に次の画像が入り、GPU でもそこに描かれる
+    scene.resources.unregister_texture(first);
+    let quadrants = scene.resources.register_texture_rgba(2, 2, &QUADRANTS).unwrap();
+    let mut sprite = textured_square(&scene, Vector2f::ZERO);
+    sprite.texture(quadrants);
+
+    let pixels = draw_textured(&mut scene, &mut manager, &mut [&mut sprite]);
+    assert_eq!(scene.gpu.renderer().atlas().layer_count(), 2);
+    assert_color(pixel(&pixels, 8, 8), [255, 0, 0], "左上");
+    assert_color(pixel(&pixels, 24, 24), [255, 255, 255], "右下");
+}
+
+#[test]
+#[should_panic(expected = "ResourceConfig::texture_atlas")]
+fn texture_atlas_config_mismatch_panics() {
+    let Some(mut scene) = scene(SHADER_2D) else { panic!("ResourceConfig::texture_atlas（GPU がないため飛ばします）") };
+    let mut config = resource_config();
+    config.texture_atlas.max_layers += 1;
+    scene.resources = ResourceManager::new(config);
+    scene.gpu.begin_frame();
+    let _ = scene.gpu.end_frame(&mut scene.resources, &[], &mut []);
 }
 
 #[test]
@@ -824,6 +894,7 @@ fn partial_pixels(scene: &mut Scene, manager: &mut DrawManager2D, object: &mut O
         surface: scene.surface,
         clear_color: Some(Color::BLACK),
         views: &[DrawView::new(&*manager)],
+        masks: &[],
     }], &mut [manager])
     .unwrap();
 
@@ -912,7 +983,7 @@ fn draw_views(scene: &mut Scene, manager: &mut DrawManager2D, object: &mut Objec
     let before = scene.gpu.heap().copied_writes;
     let draws: Vec<SurfaceDraw<'_>> = views
         .iter()
-        .map(|(surface, view)| SurfaceDraw { surface: *surface, clear_color: Some(Color::BLACK), views: std::slice::from_ref(view) })
+        .map(|(surface, view)| SurfaceDraw { surface: *surface, clear_color: Some(Color::BLACK), views: std::slice::from_ref(view), masks: &[] })
         .collect();
 
     scene.gpu.end_frame(&mut scene.resources, &draws, &mut [manager]).unwrap();
@@ -1021,8 +1092,8 @@ fn crop_cuts_off_center_frustum_3d() {
     }
     quad.end(&mut manager);
     scene.gpu.end_frame(&mut scene.resources, &[
-        SurfaceDraw { surface: scene.surface, clear_color: Some(Color::BLACK), views: std::slice::from_ref(&left) },
-        SurfaceDraw { surface: second, clear_color: Some(Color::BLACK), views: std::slice::from_ref(&right) },
+        SurfaceDraw { surface: scene.surface, clear_color: Some(Color::BLACK), views: std::slice::from_ref(&left), masks: &[] },
+        SurfaceDraw { surface: second, clear_color: Some(Color::BLACK), views: std::slice::from_ref(&right), masks: &[] },
     ], &mut [&mut manager])
     .unwrap();
 
@@ -1099,14 +1170,14 @@ fn draw_view_misuse_panics() {
     let message = misuse_message(|scene, first, second| {
         scene.gpu.begin_frame();
         let view = DrawView::new(second);
-        let _ = scene.gpu.end_frame(&mut scene.resources, &[SurfaceDraw { surface: scene.surface, clear_color: None, views: &[view] }], &mut [first]);
+        let _ = scene.gpu.end_frame(&mut scene.resources, &[SurfaceDraw { surface: scene.surface, clear_color: None, views: &[view], masks: &[] }], &mut [first]);
     });
     assert!(message.contains("draw_managers に渡されていません"), "{message}");
 
     let message = misuse_message(|scene, first, _| {
         scene.gpu.begin_frame();
         let views = [DrawView::new(first), DrawView::new(first)];
-        let _ = scene.gpu.end_frame(&mut scene.resources, &[SurfaceDraw { surface: scene.surface, clear_color: None, views: &views }], &mut [first]);
+        let _ = scene.gpu.end_frame(&mut scene.resources, &[SurfaceDraw { surface: scene.surface, clear_color: None, views: &views, masks: &[] }], &mut [first]);
     });
     assert!(message.contains("同じ DrawManager の DrawView が 2 つ以上"), "{message}");
 
@@ -1115,7 +1186,7 @@ fn draw_view_misuse_panics() {
         let view: DrawView = first.view().camera(removed, camera_at(1.0)).into();
         first.remove_camera(removed);
         scene.gpu.begin_frame();
-        let _ = scene.gpu.end_frame(&mut scene.resources, &[SurfaceDraw { surface: scene.surface, clear_color: None, views: &[view] }], &mut [first]);
+        let _ = scene.gpu.end_frame(&mut scene.resources, &[SurfaceDraw { surface: scene.surface, clear_color: None, views: &[view], masks: &[] }], &mut [first]);
     });
     assert!(message.contains("削除済みの CameraId"), "{message}");
 
@@ -1129,4 +1200,315 @@ fn draw_view_misuse_panics() {
         let _ = first.view().camera(id, camera_at(0.0)).camera(id, camera_at(1.0));
     });
     assert!(message.contains("2 回差し替えられました"), "{message}");
+}
+
+// ---- 切り取り（§10 切り取り）----
+
+// lonas::wgsl::clip を使い、アルファに切り取りの濃さを掛けるシェーダー
+const SHADER_CLIP: &str = "
+@group(0) @binding(0) var<uniform> camera: Camera;
+@group(0) @binding(1) var<storage, read> instances: array<Instance2D>;
+@group(0) @binding(2) var<storage, read> instance_order: array<u32>;
+
+struct VertexOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) color: vec4<f32>,
+    @location(1) @interpolate(flat) clip_index: u32,
+}
+
+@vertex
+fn vs(@location(0) position: vec3<f32>, @location(1) color: vec4<f32>, @builtin(instance_index) index: u32) -> VertexOut {
+    let inst = instances[instance_order[index]];
+    let world = position.xy * inst.scale + inst.position;
+    return VertexOut(camera.view_projection * vec4(world, 0.0, 1.0), color * inst.color, lonas_clip_index(index));
+}
+
+@fragment
+fn fs(in: VertexOut) -> @location(0) vec4<f32> {
+    return vec4(in.color.rgb, in.color.a * lonas_clip_coverage(in.clip, in.clip_index));
+}
+";
+
+fn clip_scene() -> Option<Scene> {
+    let clip = crate::wgsl::clip(&test_config().bindings);
+    let mut scene = scene(SHADER_2D)?;
+    scene.shader = scene.resources.register_shader(&format!("{STRUCTS}{clip}{SHADER_CLIP}")).unwrap();
+    Some(scene)
+}
+
+fn clipped_object(scene: &Scene, color: Color) -> Object2D {
+    let mut object = square_object_2d(scene, color, Vector2f::ZERO);
+    object.blend(Blend::Alpha);
+    object
+}
+
+#[test]
+fn clip_rect_cuts_and_batches_only_the_same_rect() {
+    let Some(mut scene) = scene(SHADER_2D) else { return };
+    let mut manager = manager_2d(&mut scene);
+    let mut left = square_object_2d(&scene, Color::WHITE, Vector2f::ZERO);
+    let mut right = square_object_2d(&scene, Color::WHITE, Vector2f::ZERO);
+    let mut also_left = square_object_2d(&scene, Color::WHITE, Vector2f::ZERO);
+    left.clip_rect(Some(Rect::new(0.0, 0.0, 16.0, 64.0)));
+    right.clip_rect(Some(Rect::new(48.0, 0.0, 16.0, 64.0)));
+
+    let pixels = draw_2d(&mut scene, &mut manager, &mut [&mut left, &mut right], 64.0);
+    assert_color(pixel(&pixels, 8, 8), [255, 255, 255], "左の四角の中");
+    assert_color(pixel(&pixels, 32, 8), [0, 0, 0], "どちらの四角の外");
+    assert_color(pixel(&pixels, 56, 8), [255, 255, 255], "右の四角の中");
+    // 四角が違うのでまとめない
+    assert_eq!(manager.core.single_resources().last_batches, vec![(0, 1), (1, 1)]);
+
+    // 同じ四角どうしはまとめる。続いていない同じ四角はまとめない（描く順を守る）
+    also_left.clip_rect(Some(Rect::new(0.0, 0.0, 16.0, 64.0)));
+    draw_2d(&mut scene, &mut manager, &mut [&mut left, &mut also_left, &mut right], 64.0);
+    assert_eq!(manager.core.single_resources().last_batches, vec![(0, 2), (2, 1)]);
+
+    // 画面の外の四角は描かない。外せば全体を描く
+    left.clip_rect(Some(Rect::new(100.0, 100.0, 10.0, 10.0)));
+    right.clip_rect(None);
+    let pixels = draw_2d(&mut scene, &mut manager, &mut [&mut left], 32.0);
+    assert_color(pixel(&pixels, 8, 8), [0, 0, 0], "画面の外の四角");
+    // 四角の外に丸ごと出ているインスタンスは Compute で省く
+    assert_eq!(instance_counts(&scene, &mut manager), vec![0]);
+    let pixels = draw_2d(&mut scene, &mut manager, &mut [&mut right], 64.0);
+    assert_color(pixel(&pixels, 32, 32), [255, 255, 255], "切り取りなし");
+}
+
+#[test]
+fn clip_rounded_cuts_corners_smoothly() {
+    let Some(mut scene) = clip_scene() else { return };
+    let mut manager = manager_2d(&mut scene);
+    let mut object = clipped_object(&scene, Color::WHITE);
+    object.clip_rounded(&[RoundedRect::uniform(Rect::new(8.0, 8.0, 48.0, 48.0), 16.0)]);
+
+    let pixels = draw_2d(&mut scene, &mut manager, &mut [&mut object], 64.0);
+    assert_color(pixel(&pixels, 32, 32), [255, 255, 255], "中");
+    assert_color(pixel(&pixels, 4, 32), [0, 0, 0], "四角の外");
+    assert_color(pixel(&pixels, 10, 10), [0, 0, 0], "丸めた角の外");
+    assert_color(pixel(&pixels, 32, 9), [255, 255, 255], "辺の内側");
+    // 角の円の縁（中心 (24, 24)・半径 16）は 1 画素の幅で、なかばの濃さ
+    let edge = 24.0 - 16.0 / std::f32::consts::SQRT_2;
+    let partial = pixel(&pixels, edge as u32, edge as u32)[0];
+    assert!(partial > 20 && partial < 235, "縁の濃さ {partial}");
+
+    // 2 つの角の丸い四角は、重なった所だけを描く
+    object.clip_rounded(&[RoundedRect::uniform(Rect::new(0.0, 0.0, 40.0, 64.0), 0.0), RoundedRect::uniform(Rect::new(24.0, 0.0, 40.0, 64.0), 0.0)]);
+    let pixels = draw_2d(&mut scene, &mut manager, &mut [&mut object], 64.0);
+    assert_color(pixel(&pixels, 32, 32), [255, 255, 255], "重なり");
+    assert_color(pixel(&pixels, 10, 32), [0, 0, 0], "左だけ");
+    assert_color(pixel(&pixels, 50, 32), [0, 0, 0], "右だけ");
+
+    // 5 つ目からは捨てる
+    object.clip_rounded(&[RoundedRect::default(); 5]);
+    assert_eq!(object.get_clip_rounded().len(), 4);
+}
+
+#[test]
+fn clip_follows_the_camera() {
+    let Some(mut scene) = clip_scene() else { return };
+    // 2 倍に拡大し、(16, 16) を左上にするカメラ
+    let mut manager =
+        DrawManager2D::new(&mut scene.gpu, Camera2D { position: Vector2f::new(16.0, 16.0), rotation: 0.0, zoom: 2.0 }, VertexLayout::PositionColor);
+    let mut object = clipped_object(&scene, Color::WHITE);
+    // カメラの座標で (16, 16)〜(32, 32)。画面では (0, 0)〜(32, 32)
+    object.clip_rounded(&[RoundedRect::uniform(Rect::new(16.0, 16.0, 16.0, 16.0), 0.0)]);
+    object.clip_rect(Some(Rect::new(16.0, 16.0, 16.0, 16.0)));
+
+    let pixels = draw_2d(&mut scene, &mut manager, &mut [&mut object], 64.0);
+    assert_color(pixel(&pixels, 16, 16), [255, 255, 255], "中");
+    assert_color(pixel(&pixels, 40, 16), [0, 0, 0], "四角の外");
+    assert_color(pixel(&pixels, 16, 40), [0, 0, 0], "四角の外（下）");
+}
+
+#[test]
+fn mask_multiplies_density_and_inverts() {
+    let Some(mut scene) = clip_scene() else { return };
+    let mut manager = manager_2d(&mut scene);
+    let mut mask_manager = manager_2d(&mut scene);
+    let mask = scene.gpu.create_mask_target(scene.surface);
+    let mut shape = square_object_2d(&scene, Color::WHITE, Vector2f::ZERO);
+    let mut object = clipped_object(&scene, Color::WHITE);
+    object.mask(Some((mask, false)));
+
+    let mut frame = |scene: &mut Scene, object: &mut Object2D, mask_manager: &mut DrawManager2D, manager: &mut DrawManager2D| {
+        scene.gpu.begin_frame();
+        shape.begin();
+        square_2d(&mut shape, 16.0);
+        shape.end(mask_manager);
+        object.begin();
+        square_2d(object, 64.0);
+        object.end(manager);
+        scene
+            .gpu
+            .end_frame(
+                &mut scene.resources,
+                &[SurfaceDraw {
+                    surface: scene.surface,
+                    clear_color: Some(Color::BLACK),
+                    views: &[DrawView::new(&*manager)],
+                    masks: &[MaskDraw { target: mask, views: &[DrawView::new(&*mask_manager)] }],
+                }],
+                &mut [manager, mask_manager],
+            )
+            .unwrap();
+        scene.gpu.read_pixels(scene.surface)
+    };
+
+    let pixels = frame(&mut scene, &mut object, &mut mask_manager, &mut manager);
+    assert_color(pixel(&pixels, 8, 8), [255, 255, 255], "マスクの形の中");
+    assert_color(pixel(&pixels, 32, 32), [0, 0, 0], "マスクの形の外");
+
+    object.mask(Some((mask, true)));
+    let pixels = frame(&mut scene, &mut object, &mut mask_manager, &mut manager);
+    assert_color(pixel(&pixels, 8, 8), [0, 0, 0], "invert：形の中");
+    assert_color(pixel(&pixels, 32, 32), [255, 255, 255], "invert：形の外");
+
+    // 消したマスクはマスクなしで描く
+    scene.gpu.remove_mask_target(mask);
+    assert!(!scene.gpu.is_mask_target_valid(mask));
+    let pixels = draw_2d(&mut scene, &mut manager, &mut [&mut object], 64.0);
+    assert_color(pixel(&pixels, 8, 8), [255, 255, 255], "消したマスク");
+    assert_color(pixel(&pixels, 32, 32), [255, 255, 255], "消したマスク（外）");
+}
+
+#[test]
+fn masks_follow_surface_size_and_msaa() {
+    let mut config = test_config();
+    config.initial_anti_aliasing = crate::config::AntiAliasing::Msaa { sample_count: 4 };
+    let clip = crate::wgsl::clip(&config.bindings);
+    let Ok(mut gpu) = GpuContext::new_headless(config) else { return };
+    let surface = gpu.add_offscreen(SIZE, SIZE);
+    let mut resources = ResourceManager::new(resource_config());
+    let shader = resources.register_shader(&format!("{STRUCTS}{clip}{SHADER_CLIP}")).unwrap();
+    let mut scene = Scene { gpu, surface, resources, shader };
+    let mut manager = manager_2d(&mut scene);
+    let mut mask_manager = manager_2d(&mut scene);
+    let mask = scene.gpu.create_mask_target(scene.surface);
+    // マスクを 2 つ作り、2 つ目にだけ描く
+    let other = scene.gpu.create_mask_target(scene.surface);
+    let mut shape = square_object_2d(&scene, Color::WHITE, Vector2f::new(32.0, 0.0));
+    let mut object = clipped_object(&scene, Color::WHITE);
+    object.mask(Some((other, false)));
+
+    scene.gpu.begin_frame();
+    shape.begin();
+    square_2d(&mut shape, 32.0);
+    shape.end(&mut mask_manager);
+    object.begin();
+    square_2d(&mut object, 64.0);
+    object.end(&mut manager);
+    scene
+        .gpu
+        .end_frame(
+            &mut scene.resources,
+            &[SurfaceDraw {
+                surface: scene.surface,
+                clear_color: Some(Color::BLACK),
+                views: &[DrawView::new(&manager)],
+                masks: &[MaskDraw { target: other, views: &[DrawView::new(&mask_manager)] }],
+            }],
+            &mut [&mut manager, &mut mask_manager],
+        )
+        .unwrap();
+    let pixels = scene.gpu.read_pixels(scene.surface);
+
+    assert_color(pixel(&pixels, 48, 8), [255, 255, 255], "2 つ目のマスクの形の中");
+    assert_color(pixel(&pixels, 16, 8), [0, 0, 0], "2 つ目のマスクの形の外");
+    let textures = scene.gpu.surface_masks(scene.surface).textures().unwrap();
+    assert_eq!(textures.texture().size(), wgpu::Extent3d { width: SIZE, height: SIZE, depth_or_array_layers: 2 });
+    let _ = mask;
+}
+
+type MaskCase = fn(&mut Scene, MaskTargetId, SurfaceId);
+
+#[test]
+fn mask_misuse_panics() {
+    let cases: [(&str, MaskCase); 2] = [
+        ("別のサーフェスのマスク", |scene, mask, other| {
+            scene.gpu.begin_frame();
+            let _ = scene.gpu.end_frame(
+                &mut scene.resources,
+                &[SurfaceDraw { surface: other, clear_color: None, views: &[], masks: &[MaskDraw { target: mask, views: &[] }] }],
+                &mut [],
+            );
+        }),
+        ("削除済みの MaskTargetId", |scene, mask, _| {
+            scene.gpu.remove_mask_target(mask);
+            scene.gpu.begin_frame();
+            let _ = scene.gpu.end_frame(
+                &mut scene.resources,
+                &[SurfaceDraw { surface: scene.surface, clear_color: None, views: &[], masks: &[MaskDraw { target: mask, views: &[] }] }],
+                &mut [],
+            );
+        }),
+    ];
+
+    for (expected, case) in cases {
+        let Some(mut scene) = scene(SHADER_2D) else { return };
+        let mask = scene.gpu.create_mask_target(scene.surface);
+        let other = scene.gpu.add_offscreen(SIZE, SIZE);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| case(&mut scene, mask, other)));
+        let message = result.expect_err(expected);
+        let message = message.downcast_ref::<String>().cloned().or_else(|| message.downcast_ref::<&str>().map(|s| s.to_string())).unwrap();
+        assert!(message.contains(expected), "{message}");
+    }
+}
+
+#[test]
+fn released_object_moves_to_another_manager() {
+    let Some(mut scene) = scene(SHADER_2D) else { return };
+    let mut first = manager_2d(&mut scene);
+    // 右に 32 ずらすカメラの DrawManager2D
+    let mut second =
+        DrawManager2D::new(&mut scene.gpu, Camera2D { position: Vector2f::new(-32.0, 0.0), rotation: 0.0, zoom: 1.0 }, VertexLayout::PositionColor);
+    let mut object = square_object_2d(&scene, Color::WHITE, Vector2f::ZERO);
+
+    let pixels = draw_2d(&mut scene, &mut first, &mut [&mut object], 16.0);
+    assert_color(pixel(&pixels, 8, 8), [255, 255, 255], "初めの DrawManager");
+
+    // 放した後は別の DrawManager に end できる。keep でも全部を送り直す
+    object.release();
+    scene.gpu.begin_frame();
+    object.keep(&mut second);
+    scene
+        .gpu
+        .end_frame(
+            &mut scene.resources,
+            &[SurfaceDraw { surface: scene.surface, clear_color: Some(Color::BLACK), views: &[DrawView::new(&first), DrawView::new(&second)], masks: &[] }],
+            &mut [&mut first, &mut second],
+        )
+        .unwrap();
+    let pixels = scene.gpu.read_pixels(scene.surface);
+    assert_color(pixel(&pixels, 8, 8), [0, 0, 0], "初めの DrawManager では描かない");
+    assert_color(pixel(&pixels, 40, 8), [255, 255, 255], "次の DrawManager");
+
+    // 次のフレームも次の DrawManager で描け、初めの DrawManager に渡すと panic
+    let pixels = draw_2d(&mut scene, &mut second, &mut [&mut object], 16.0);
+    assert_color(pixel(&pixels, 40, 8), [255, 255, 255], "次のフレーム");
+    scene.gpu.begin_frame();
+    object.begin();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        object.end(&mut first);
+    }));
+    assert!(result.is_err(), "初めの DrawManager に戻すには release が要る");
+}
+
+#[test]
+fn text_shader_uses_clip() {
+    #[cfg(feature = "text")]
+    {
+        use crate::text::GlyphMethod;
+        use crate::wgsl::Dimension as ShaderDimension;
+
+        let mut resources = ResourceManager::new(resource_config());
+        let bindings = test_config().bindings;
+        let text = resources.register_shader(&crate::wgsl::text_shader(&bindings, GlyphMethod::Vector, ShaderDimension::D2)).unwrap();
+        let plain = resources.register_shader(&format!("{STRUCTS}{SHADER_2D}")).unwrap();
+        let clip = resources.register_shader(&format!("{STRUCTS}{}{SHADER_CLIP}", crate::wgsl::clip(&bindings))).unwrap();
+
+        assert!(resources.shader_uses_clip(text));
+        assert!(resources.shader_uses_clip(clip));
+        assert!(!resources.shader_uses_clip(plain));
+    }
 }

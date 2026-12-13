@@ -13,6 +13,8 @@ pub fn resource_config() -> ResourceConfig {
     ResourceConfig {
         // LonasConfig::bindings と同じ値（§11 ResourceManager）
         bindings: config().bindings,
+        // LonasConfig::texture_atlas と同じ値（§11 容量を超えた場合）
+        texture_atlas: config().texture_atlas,
         // text feature を外した場合、この項目はない
         #[cfg(feature = "text")]
         text: TextConfig {
@@ -55,6 +57,9 @@ pub fn config() -> LonasConfig {
             glyph_atlas_rgba: BindingSlot { group: 1, binding: 4 },
             glyph_sampler: BindingSlot { group: 1, binding: 5 },
             glyph_rects: BindingSlot { group: 1, binding: 6 },
+            clips: BindingSlot { group: 0, binding: 3 },
+            instance_clips: BindingSlot { group: 0, binding: 4 },
+            masks: BindingSlot { group: 1, binding: 7 },
         },
         coordinate_system: CoordinateSystemConfig {
             origin_2d: Origin2D::TopLeft,

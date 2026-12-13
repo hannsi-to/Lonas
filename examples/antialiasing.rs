@@ -137,6 +137,7 @@ impl State {
             surface: self.surface,
             clear_color: Some(Color::rgb(0.05, 0.05, 0.07)),
             views: &[DrawView::new(&self.manager)],
+            masks: &[],
         }], &mut [&mut self.manager])
         .expect("GPU のデバイスが失われました"); // 作り直す例は test1.rs（§12 デバイスの喪失）
     }

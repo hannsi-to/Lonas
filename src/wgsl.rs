@@ -48,6 +48,96 @@ pub(crate) const CAMERA_SIZE: u32 = 224;
 #[allow(dead_code)] // 段階 7（texture_rects）で使う
 pub(crate) const TEXTURE_RECT_SIZE: u32 = 32;
 pub(crate) const GLYPH_RECT_SIZE: u32 = 32;
+// LonasClip の大きさ（§10 切り取り）
+pub(crate) const CLIP_SIZE: u32 = 176;
+
+// 切り取りの struct の定義（§10 切り取り）。clip() が先頭に付ける
+const CLIP_STRUCTS: &str = r#"
+struct LonasClipRounded {
+    // x・y が小さい方の角と大きい方の角（カメラの座標）
+    rect: vec4<f32>,
+    // 角ごとの半径。(x, y) の角から辺を回る順
+    radii: vec4<f32>,
+}
+
+struct LonasClip {
+    // 描画先の画素 → カメラの座標：xy * 画素の x + zw * 画素の y + origin.xy
+    pixel_to_world: vec4<f32>,
+    // xy：画素 (0, 0) のカメラの座標。z：カメラの座標の 1 あたりの画素の数
+    origin: vec4<f32>,
+    rounded: array<LonasClipRounded, 4>,
+    rounded_count: u32,
+    // マスクのレイヤー。0xffffffff ならマスクなし
+    mask_layer: u32,
+    mask_invert: u32,
+    _pad: u32,
+}
+"#;
+
+// 切り取り（§10 切り取り）の宣言と関数。STRUCTS と同じく、自分の WGSL の先頭につなげる
+// バインディングの番号が BindingConfig 次第のため、設定から WGSL を作る。宣言する名前は lonas_clips・lonas_instance_clips・lonas_masks
+//
+// lonas_clip_index(instance_index)：頂点シェーダーで、そのインスタンスの切り取りの番号を読む。@interpolate(flat) でフラグメントへ渡す
+// lonas_clip_coverage(position, clip_index)：フラグメントシェーダーで、@builtin(position) の画素の濃さ（0〜1）を返す。アルファに掛ける
+//   角の丸い四角（Object2D::clip_rounded）とマスク（Object2D::mask）を見る。縁は 1 画素の幅でなめらか
+//   四角（Object2D::clip_rect）は Lonas が描く時に set_scissor_rect で切るため、この関数を呼ばなくても効く
+//   番号 0 は切り取りなし（1 を返す）
+//
+// let src = format!("{}{}{}", lonas::wgsl::STRUCTS, lonas::wgsl::clip(&config.bindings), MY_WGSL);
+pub fn clip(bindings: &crate::config::BindingConfig) -> String {
+    let (clips, instance_clips, masks) = (bindings.clips, bindings.instance_clips, bindings.masks);
+
+    format!(
+        "{CLIP_STRUCTS}
+@group({}) @binding({}) var<storage, read> lonas_clips: array<LonasClip>;
+@group({}) @binding({}) var<storage, read> lonas_instance_clips: array<u32>;
+@group({}) @binding({}) var lonas_masks: texture_2d_array<f32>;
+
+fn lonas_clip_index(instance_index: u32) -> u32 {{
+    return lonas_instance_clips[instance_index];
+}}
+
+// 角の丸い四角からの距離（カメラの座標。外が正）
+fn lonas_rounded_distance(p: vec2<f32>, rounded: LonasClipRounded) -> f32 {{
+    let center = (rounded.rect.xy + rounded.rect.zw) * 0.5;
+    let half = max((rounded.rect.zw - rounded.rect.xy) * 0.5, vec2(0.0));
+    let q = p - center;
+    var radius = select(rounded.radii.z, rounded.radii.y, q.y < 0.0);
+    if (q.x < 0.0) {{
+        radius = select(rounded.radii.w, rounded.radii.x, q.y < 0.0);
+    }}
+    radius = clamp(radius, 0.0, min(half.x, half.y));
+    let d = abs(q) - half + vec2(radius);
+    return length(max(d, vec2(0.0))) + min(max(d.x, d.y), 0.0) - radius;
+}}
+
+fn lonas_clip_coverage(position: vec4<f32>, clip_index: u32) -> f32 {{
+    if (clip_index == 0u) {{
+        return 1.0;
+    }}
+
+    let clip = &lonas_clips[clip_index];
+    let world = (*clip).pixel_to_world.xy * position.x + (*clip).pixel_to_world.zw * position.y + (*clip).origin.xy;
+    var coverage = 1.0;
+
+    for (var i = 0u; i < min((*clip).rounded_count, 4u); i++) {{
+        let distance = lonas_rounded_distance(world, (*clip).rounded[i]) * (*clip).origin.z;
+        coverage = min(coverage, clamp(0.5 - distance, 0.0, 1.0));
+    }}
+
+    if ((*clip).mask_layer != 0xffffffffu) {{
+        let size = vec2<i32>(textureDimensions(lonas_masks));
+        let texel = clamp(vec2<i32>(floor(position.xy)), vec2(0), size - vec2(1));
+        let density = textureLoad(lonas_masks, texel, i32((*clip).mask_layer), 0).a;
+        coverage *= select(density, 1.0 - density, (*clip).mask_invert != 0u);
+    }}
+
+    return coverage;
+}}
+",
+        clips.group, clips.binding, instance_clips.group, instance_clips.binding, masks.group, masks.binding,
+    )
+}
 
 // グリフのアトラスを読む関数（§13 シェーダー）。STRUCTS と同じく、自分の WGSL の先頭につなげる
 // アトラス・サンプラー・表の要素を引数で受け取る（WGSL ではストレージの配列を関数に渡しにくいため）
@@ -122,8 +212,9 @@ pub fn text_shader(bindings: &crate::config::BindingConfig, method: crate::text:
         Dimension::D3 => ("Instance3D", "let world = inst.transform * vec4(position, 1.0);"),
     };
     let (camera, instances, order) = (bindings.camera, bindings.instances, bindings.instance_order);
+    let clip = clip(bindings);
     let common = format!(
-        "{STRUCTS}
+        "{STRUCTS}{clip}
 @group({}) @binding({}) var<uniform> camera: Camera;
 @group({}) @binding({}) var<storage, read> instances: array<{instance}>;
 @group({}) @binding({}) var<storage, read> instance_order: array<u32>;
@@ -134,17 +225,19 @@ pub fn text_shader(bindings: &crate::config::BindingConfig, method: crate::text:
     match method {
         GlyphMethod::Vector => format!(
             "{common}
-struct LonasTextOut {{ @builtin(position) clip: vec4<f32>, @location(0) color: vec4<f32> }}
+struct LonasTextOut {{ @builtin(position) clip: vec4<f32>, @location(0) color: vec4<f32>, @location(1) @interpolate(flat) clip_index: u32 }}
 
 @vertex
 fn vs(@location(0) position: vec3<f32>, @location(1) color: vec4<f32>, @builtin(instance_index) index: u32) -> LonasTextOut {{
     let inst = instances[instance_order[index]];
     {world}
-    return LonasTextOut(camera.view_projection * world, color * inst.color);
+    return LonasTextOut(camera.view_projection * world, color * inst.color, lonas_clip_index(index));
 }}
 
 @fragment
-fn fs(in: LonasTextOut) -> @location(0) vec4<f32> {{ return in.color; }}
+fn fs(in: LonasTextOut) -> @location(0) vec4<f32> {{
+    return vec4(in.color.rgb, in.color.a * lonas_clip_coverage(in.clip, in.clip_index));
+}}
 "
         ),
         // 頂点の色 × 覆い率。VertexLayout::PositionColorUvNormal で描く（normal.x がグリフの番号、normal.y が太らせる量）
@@ -170,6 +263,7 @@ struct LonasTextOut {{
     @location(1) uv: vec2<f32>,
     @location(2) @interpolate(flat) slot: u32,
     @location(3) thickening: f32,
+    @location(4) @interpolate(flat) clip_index: u32,
 }}
 
 @vertex
@@ -182,12 +276,12 @@ fn vs(
 ) -> LonasTextOut {{
     let inst = instances[instance_order[index]];
     {world}
-    return LonasTextOut(camera.view_projection * world, color * inst.color, uv, u32(normal.x + 0.5), normal.y);
+    return LonasTextOut(camera.view_projection * world, color * inst.color, uv, u32(normal.x + 0.5), normal.y, lonas_clip_index(index));
 }}
 
 @fragment
 fn fs(in: LonasTextOut) -> @location(0) vec4<f32> {{
-    let coverage = {coverage};
+    let coverage = {coverage} * lonas_clip_coverage(in.clip, in.clip_index);
     return vec4(in.color.rgb, in.color.a * coverage);
 }}
 ",

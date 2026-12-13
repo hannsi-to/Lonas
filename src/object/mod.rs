@@ -15,7 +15,9 @@ use crate::config::{Blend, CullMode};
 use crate::draw::{CameraId, DrawManager2D, DrawManager3D};
 use crate::gpu::GpuContext;
 use crate::instance::{Instance2D, Instance3D};
-use crate::math::{Vector2f, Vector3f};
+use crate::draw::ClipSettings;
+use crate::gpu::MaskTargetId;
+use crate::math::{Rect, RoundedRect, Vector2f, Vector3f};
 use crate::memory::MemoryUpdateType;
 use crate::resource::{ShaderId, TextureId};
 use crate::vertex::Vertex;
@@ -42,7 +44,7 @@ macro_rules! object_common {
 
                 // 別の DrawManager* の CameraId・削除済みの CameraId は panic（§5・§11）
                 draw_manager.cameras.check(camera);
-                let context = EndContext { camera, layer: self.layer_setting(), bounds: self.bounds_setting() };
+                let context = EndContext { camera, layer: self.layer_setting(), bounds: self.bounds_setting(), clip: self.clip_setting() };
                 self.core.end(&mut draw_manager.core, context);
                 self
             }
@@ -229,7 +231,11 @@ pub struct Object2D {
     pub(crate) core: ObjectCore<Instance2D>,
     layer: Option<i32>,
     bounding_circle: Option<(Vector2f, f32)>,
+    clip: ClipSettings,
 }
+
+// clip_rounded に渡せる数（§10 切り取り）
+pub const MAX_CLIP_ROUNDED: usize = 4;
 
 pub struct Object3D {
     pub(crate) core: ObjectCore<Instance3D>,
@@ -242,7 +248,72 @@ object_common!(Object3D, Instance3D, DrawManager3D);
 impl Object2D {
     // フレーム番号と Object の識別子を受け取る（§2 begin / end の対応）
     pub fn new(gpu: &GpuContext) -> Self {
-        Self { core: ObjectCore::new(gpu, Winding::CounterClockwiseXy), layer: None, bounding_circle: None }
+        Self { core: ObjectCore::new(gpu, Winding::CounterClockwiseXy), layer: None, bounding_circle: None, clip: ClipSettings::default() }
+    }
+
+    // ---- 切り取り（§10 切り取り）。どれも次の end から効き、すべての中に入った所だけを描く ----
+
+    // 四角の外を描かない。座標はカメラと同じ（頂点・インスタンスの位置と同じ物差し）。None で外す
+    // 同じ四角の Object2D どうしだけを 1 回の DrawCall にまとめ、描く時に set_scissor_rect で切る（シェーダーによらず効く）
+    // 四角を画素に直した範囲が空なら描かない。カメラが回っている時は、四角を囲む画素の四角で切る
+    pub fn clip_rect(&mut self, rect: Option<Rect>) -> &mut Self {
+        if self.clip.rect == rect {
+            self.core.warn_redundant("clip_rect");
+        }
+
+        self.clip.rect = rect;
+        self
+    }
+
+    // 角の丸い四角の外を描かない。座標は clip_rect と同じ。空で外す。MAX_CLIP_ROUNDED（4）つまでで、5 つ目からは捨てて警告する（この Object で 1 回）
+    // シェーダーが lonas::wgsl::clip の lonas_clip_coverage を呼ぶ時だけ効く（ResourceManager::shader_uses_clip）
+    pub fn clip_rounded(&mut self, rounded: &[RoundedRect]) -> &mut Self {
+        if rounded.len() > MAX_CLIP_ROUNDED {
+            self.core.warn_once("clip_rounded", "clip_rounded に 5 つ以上の角の丸い四角が渡されました。5 つ目からは使いません");
+        }
+
+        let count = rounded.len().min(MAX_CLIP_ROUNDED);
+        let mut array = [RoundedRect::default(); MAX_CLIP_ROUNDED];
+        array[..count].copy_from_slice(&rounded[..count]);
+        self.clip.rounded = array;
+        self.clip.rounded_count = count as u8;
+        self
+    }
+
+    // マスクの濃さ（アルファ）を掛けて描く。invert が true なら 1 − 濃さ（形の外だけを描く）。None で外す
+    // マスクは描くサーフェスのもの（GpuContext::create_mask_target）。別のサーフェスのマスク・消したマスクは、マスクなしで描いて警告する
+    // シェーダーが lonas_clip_coverage を呼ぶ時だけ効く
+    pub fn mask(&mut self, mask: Option<(MaskTargetId, bool)>) -> &mut Self {
+        if self.clip.mask == mask {
+            self.core.warn_redundant("mask");
+        }
+
+        self.clip.mask = mask;
+        self
+    }
+
+    // GPU の領域を放し、DrawManager2D とのつながりを切る（§10 切り取り：別の DrawManager へ移す）
+    // 次の end / keep は、どの DrawManager2D に渡してもよい（初めての end と同じく、領域を取り直してすべてを転送する）
+    // 放した領域は次の end_frame の後に解放する（drop と同じ）。このフレームにもう end していれば、このフレームはその DrawManager2D で描く
+    pub fn release(&mut self) -> &mut Self {
+        self.core.release();
+        self
+    }
+
+    pub fn get_clip_rect(&self) -> Option<Rect> {
+        self.clip.rect
+    }
+
+    pub fn get_clip_rounded(&self) -> &[RoundedRect] {
+        self.clip.rounded()
+    }
+
+    pub fn get_mask(&self) -> Option<(MaskTargetId, bool)> {
+        self.clip.mask
+    }
+
+    fn clip_setting(&self) -> ClipSettings {
+        self.clip
     }
 
     // 2D のみ。未指定なら LonasConfig::layer_when_unset（§10 描画順）
@@ -298,6 +369,10 @@ impl Object3D {
 
     fn layer_setting(&self) -> Option<i32> {
         None
+    }
+
+    fn clip_setting(&self) -> ClipSettings {
+        ClipSettings::default()
     }
 
     fn bounds_setting(&self) -> Option<[f32; 4]> {

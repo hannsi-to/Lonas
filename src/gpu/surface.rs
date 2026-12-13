@@ -40,6 +40,8 @@ pub(crate) struct SurfaceState {
     pending_anti_aliasing: Option<AntiAliasing>,
     // TAA の履歴を捨てるか（§11 カメラのカット）。TAA は段階 8 で使う
     pub history_invalidated: bool,
+    // このサーフェスのマスク（§10 切り取り）
+    pub masks: super::mask::SurfaceMasks,
 }
 
 impl SurfaceState {
@@ -107,6 +109,7 @@ impl SurfaceState {
             anti_aliasing,
             pending_anti_aliasing: None,
             history_invalidated: true,
+            masks: Default::default(),
         }
     }
 

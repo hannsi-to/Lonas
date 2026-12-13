@@ -137,6 +137,7 @@ impl State {
                 surface: self.surface,
                 clear_color: Some(Color::rgb(0.1, 0.1, 0.12)),
                 views: &[DrawView::new(&self.bitmap_manager), DrawView::new(&self.vector_manager)],
+                masks: &[],
             }], &mut [&mut self.bitmap_manager, &mut self.vector_manager])
             .expect("GPU のデバイスが失われました");
     }

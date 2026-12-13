@@ -1,5 +1,5 @@
 // GPU 上のテクスチャアトラス（§11 TextureAtlas）
-// 配置の計算は packer、画像の転送・ミップマップ・レイヤーの追加・texture_rects の表はここで行う
+// 配置は登録の時に ResourceManager が決める（満ちたら Err にするため）。画像の転送・ミップマップ・レイヤーの追加・texture_rects の表はここで行う
 
 use std::collections::HashMap;
 
@@ -25,7 +25,9 @@ struct GpuTextureRect {
 const _: () = assert!(size_of::<GpuTextureRect>() == crate::wgsl::TEXTURE_RECT_SIZE as usize);
 
 pub(crate) struct Atlas {
-    packer: ShelfPacker,
+    // 今のレイヤー数と上限
+    layers: u32,
+    max_layers: u32,
     size: u32,
     mip_level_count: u32,
     growth_factor: f32,
@@ -55,8 +57,10 @@ impl Atlas {
             ..Default::default()
         });
         let texture = create_texture(device, atlas.size, atlas.initial_layers, atlas.mip_level_count);
+        let (_, missing) = ShelfPacker::for_texture_atlas(atlas);
         let mut result = Self {
-            packer: ShelfPacker::new(atlas.size, atlas.padding, atlas.mip_level_count, atlas.initial_layers, atlas.max_layers),
+            layers: atlas.initial_layers,
+            max_layers: atlas.max_layers,
             size: atlas.size,
             mip_level_count: atlas.mip_level_count,
             growth_factor: config.dynamic_growth_factor,
@@ -69,7 +73,7 @@ impl Atlas {
         };
 
         // 番号 0 はテクスチャ未指定のピンク紫の 1 画素
-        result.add(device, queue, 0, &TextureData::from_rgba(1, 1, MISSING.to_vec()));
+        result.add(device, queue, 0, missing, &TextureData::from_rgba(1, 1, MISSING.to_vec()));
 
         result
     }
@@ -86,16 +90,14 @@ impl Atlas {
         &self.rects
     }
 
-    // 配置を決め、余白を付けて転送し、ミップマップを作る（end_frame の「2. リソースの反映」）
-    // ミップマップは自分の encoder ですぐに送る。同じフレームの後の登録でレイヤーを増やしても、作り終えた内容をコピーできるように
-    pub(crate) fn add(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, slot: u32, data: &TextureData) {
-        let placement = match self.packer.allocate(data.width, data.height) {
-            Some(placement) => placement,
-            None => {
-                self.add_layers(device, queue);
-                self.packer.allocate(data.width, data.height).expect("レイヤーを増やした後も配置できません")
-            }
-        };
+    // 登録の時に決めた場所へ、余白を付けて転送し、ミップマップを作る（end_frame の「2. リソースの反映」）
+    // 場所のレイヤーがまだなければ増やす。ミップマップは自分の encoder ですぐに送る。同じフレームの後の登録でレイヤーを増やしても、作り終えた内容をコピーできるように
+    pub(crate) fn add(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, slot: u32, placement: Placement, data: &TextureData) {
+        assert_eq!((placement.width, placement.height), (data.width, data.height), "テクスチャの中身の大きさが配置と違います");
+
+        if placement.layer >= self.layers {
+            self.add_layers(device, queue, placement.layer + 1);
+        }
 
         self.upload(device, queue, &placement, data);
         self.placements.insert(slot, placement);
@@ -141,16 +143,14 @@ impl Atlas {
         }
     }
 
-    // 空いた場所は同じ棚の中で再利用する。表の値は番号が再利用されるまで残す（§11 UV の変換）
+    // 場所の空きは ResourceManager が戻す。表の値は番号が再利用されるまで残す（§11 UV の変換）
     pub(crate) fn remove(&mut self, slot: u32) {
-        if let Some(placement) = self.placements.remove(&slot) {
-            self.packer.deallocate(placement);
-        }
+        self.placements.remove(&slot);
     }
 
     #[cfg(test)]
     pub(crate) fn layer_count(&self) -> u32 {
-        self.packer.layer_count()
+        self.layers
     }
 
     #[cfg(test)]
@@ -191,15 +191,15 @@ impl Atlas {
         }
     }
 
-    // max_layers まで増やす。より多いレイヤーのテクスチャを作り、既存の内容をコピーして差し替える（§11 容量を超えた場合）
-    fn add_layers(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
-        let current = self.packer.layer_count();
-        let target = ((current as f32 * self.growth_factor).ceil() as u32).max(current + 1).min(self.packer.max_layers());
+    // needed 枚以上、max_layers まで増やす。より多いレイヤーのテクスチャを作り、既存の内容をコピーして差し替える（§11 容量を超えた場合）
+    // ResourceManager が max_layers を超える場所を渡すことはない
+    fn add_layers(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, needed: u32) {
+        let current = self.layers;
 
-        // max_layers を超えるなら、ここで panic する
-        self.packer.add_layers(target.max(current + 1) - current);
+        assert!(needed <= self.max_layers, "テクスチャアトラスのレイヤー数が max_layers（{}）を超えます", self.max_layers);
+        self.layers = ((current as f32 * self.growth_factor).ceil() as u32).max(needed).min(self.max_layers);
 
-        let texture = create_texture(device, self.size, self.packer.layer_count(), self.mip_level_count);
+        let texture = create_texture(device, self.size, self.layers, self.mip_level_count);
         // 新しいテクスチャへの書き込み（write_texture）より先に、コピーを終えておく
         let mut encoder = device.create_command_encoder(&Default::default());
 

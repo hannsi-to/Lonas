@@ -4,6 +4,7 @@
 mod features;
 pub(crate) mod frame;
 pub(crate) mod heap;
+pub(crate) mod mask;
 mod surface;
 
 use std::collections::{HashMap, HashSet};
@@ -22,6 +23,8 @@ use crate::slots::Slots;
 use crate::{color::Color, memory::ManagerId};
 use frame::FrameClock;
 use heap::Heap;
+pub use mask::{MaskDraw, MaskTargetId};
+use mask::MaskEntry;
 pub use surface::SurfaceId;
 use surface::SurfaceState;
 
@@ -51,6 +54,8 @@ pub struct SurfaceDraw<'a> {
     pub clear_color: Option<Color>,
     // 渡した順に描画する。DrawManager* の実体は end_frame の draw_managers に渡す（§11 同じ DrawManager* を複数のサーフェスに描く）
     pub views: &'a [DrawView],
+    // このサーフェスのマスクに描くもの（§10 切り取り）。views より先に、マスクを消してから描く。渡さなかったマスクは消すだけ
+    pub masks: &'a [MaskDraw<'a>],
 }
 
 // SurfaceId の発行元を区別するための番号（ResourceManager と同じ考え方、§11 ID）
@@ -63,6 +68,8 @@ pub struct GpuContext {
     queue: wgpu::Queue,
     config: LonasConfig,
     surfaces: Slots<SurfaceState>,
+    // マスク（§10 切り取り）
+    masks: Slots<MaskEntry>,
     heap: Heap,
     renderer: Renderer,
     frame: FrameClock,
@@ -204,6 +211,7 @@ impl GpuContext {
             queue,
             config,
             surfaces: Slots::new(id, 0),
+            masks: Slots::new(id, 0),
             heap,
             renderer,
             frame: FrameClock::new(),
@@ -227,9 +235,37 @@ impl GpuContext {
 
     // サーフェスを取り除き、new / add_surface で渡したウィンドウを手放す（§11 複数ウィンドウ）
     // 以降、その SurfaceId を渡すと panic。番号は再利用されるが、世代で古い ID と区別する
+    // そのサーフェスのマスクも消える（以降、そのマスクの MaskTargetId を渡すと panic）
     pub fn remove_surface(&mut self, surface: SurfaceId) {
         self.check_surface(surface);
-        self.surfaces.remove(surface.0);
+
+        if let Some(state) = self.surfaces.remove(surface.0) {
+            for mask in state.masks.ids() {
+                self.masks.remove(mask.0);
+            }
+        }
+    }
+
+    // サーフェスと同じ大きさのマスクを作る（§10 切り取り）。大きさはサーフェスについていく
+    // 描くものは end_frame の SurfaceDraw::masks で渡し、Object2D::mask で使う。画像は 1 画素 4 バイトで、アルファを濃さとして使う
+    pub fn create_mask_target(&mut self, surface: SurfaceId) -> MaskTargetId {
+        self.check_surface(surface);
+
+        let id = MaskTargetId(self.masks.insert(MaskEntry { surface }));
+        self.surface_mut(surface).masks.add(id);
+        id
+    }
+
+    // 以降、その MaskTargetId を end_frame に渡すと panic。Object2D::mask で使っている物はマスクなしで描く（警告する）
+    pub fn remove_mask_target(&mut self, mask: MaskTargetId) {
+        assert!(self.masks.owns(mask.0), "別の GpuContext の MaskTargetId です");
+        let entry = self.masks.remove(mask.0).expect("削除済みの MaskTargetId です");
+
+        self.surface_mut(entry.surface).masks.remove(mask);
+    }
+
+    pub fn is_mask_target_valid(&self, mask: MaskTargetId) -> bool {
+        self.masks.owns(mask.0) && self.masks.get(mask.0).is_some()
     }
 
     // 大きさを記録するだけにし、次の begin_frame で反映する（§11 深度バッファのリサイズ時）
@@ -294,6 +330,12 @@ impl GpuContext {
             &self.config.bindings,
             "ResourceConfig::bindings が LonasConfig::bindings と違います。同じ値を渡してください",
         );
+        // テクスチャの場所は ResourceConfig::texture_atlas で決めるため、同じ値でなければ誤用（§11 容量を超えた場合）
+        assert_eq!(
+            resource_manager.texture_atlas_config(),
+            &self.config.texture_atlas,
+            "ResourceConfig::texture_atlas が LonasConfig::texture_atlas と違います。同じ値を渡してください",
+        );
 
         let mut seen = HashSet::new();
 
@@ -315,10 +357,21 @@ impl GpuContext {
 
         for draw in surfaces {
             let mut in_surface = HashSet::new();
+            let mut targets = HashSet::new();
 
-            for view in draw.views {
+            for mask in draw.masks {
+                assert!(self.masks.owns(mask.target.0), "別の GpuContext の MaskTargetId です");
+                let entry = self.masks.get(mask.target.0).expect("削除済みの MaskTargetId が end_frame に渡されました");
+                assert_eq!(entry.surface, draw.surface, "SurfaceDraw::masks に、別のサーフェスのマスクが渡されました");
+                assert!(targets.insert(mask.target), "1 つのサーフェスの masks に、同じマスクが 2 回以上あります");
+            }
+
+            for view in draw.views.iter().chain(draw.masks.iter().flat_map(|mask| mask.views)) {
                 assert!(index_of.contains_key(&view.manager), "DrawView が指す DrawManager が end_frame の draw_managers に渡されていません");
-                assert!(in_surface.insert(view.manager), "1 つのサーフェスの views に、同じ DrawManager の DrawView が 2 つ以上あります");
+                assert!(
+                    in_surface.insert(view.manager),
+                    "1 つのサーフェスの views と masks に、同じ DrawManager の DrawView が 2 つ以上あります",
+                );
             }
         }
 
@@ -362,24 +415,34 @@ impl GpuContext {
         }
 
         // 5. カメラと Compute：DrawView ごとに描画の順を決め、引数とインスタンス番号のリストを書かせる
+        // マスクに描く DrawView（§10 切り取り）も同じく用意する
         let motion_format = self.config.taa.motion_vector_format;
         let mut prepared = Vec::new();
+        let mut prepared_masks = Vec::new();
 
         for draw in surfaces {
-            let surface = self.surface(draw.surface);
+            let surface = self.surfaces.get_mut(draw.surface.0).expect("end_frame の最初に確かめた");
             let (width, height) = surface.size();
             let viewport = Vector2f::new(width.max(1) as f32, height.max(1) as f32);
+            let target_size = (width.max(1), height.max(1));
             let anti_aliasing = surface.anti_aliasing;
+            let sample_count = render::antialiasing::sample_count(anti_aliasing);
             let target = TargetFormat {
                 color: surface.format(),
-                sample_count: render::antialiasing::sample_count(anti_aliasing),
+                sample_count,
                 motion: (anti_aliasing == AntiAliasing::Taa).then(|| render::antialiasing::motion_texture_format(motion_format)),
+                mask: false,
             };
+            let mask_target = TargetFormat { color: mask::MASK_FORMAT, sample_count, motion: None, mask: true };
             // TAA はフレームごとにカメラを 1 ピクセル未満ずらす（§11 TAA で必要になるもの）
             let jitter = if anti_aliasing == AntiAliasing::Taa { render::antialiasing::jitter(frame) } else { Vector2f::ZERO };
-            let mut per_surface = Vec::new();
 
-            for view in draw.views {
+            surface.masks.prepare(&self.device, target_size, sample_count);
+
+            let surface = self.surfaces.get(draw.surface.0).expect("end_frame の最初に確かめた");
+            let mask_layers = surface.masks.layers();
+            let masks_view = surface.masks.textures().map(|textures| &textures.array_view);
+            let mut prepare_view = |view: &DrawView, target: TargetFormat, jitter: Vector2f, clip: render::ClipContext<'_>| {
                 let manager = &mut draw_managers[index_of[&view.manager]];
                 let cameras = manager.camera_frames(viewport, jitter, view);
                 let commands = &manager.core().draw_commands;
@@ -387,7 +450,7 @@ impl GpuContext {
                 let camera_slots: Vec<u32> = camera_ids.into_iter().map(|id| manager.camera_slot(id)).collect();
                 let core = manager.core();
 
-                per_surface.push(self.renderer.prepare(
+                self.renderer.prepare(
                     &self.device,
                     &self.queue,
                     &mut encoder,
@@ -398,20 +461,81 @@ impl GpuContext {
                     &cameras,
                     &camera_slots,
                     target,
+                    target_size,
+                    clip,
                     frame,
-                ));
+                )
+            };
+
+            // マスクは前のフレームの中身を残さず、毎フレーム描き直す。ずらさない
+            let mut per_mask = HashMap::new();
+
+            for mask in draw.masks {
+                let layer = mask_layers[&mask.target];
+                let views: Vec<_> = mask
+                    .views
+                    .iter()
+                    .map(|view| {
+                        prepare_view(view, mask_target, Vector2f::ZERO, render::ClipContext { masks: render::clip::MaskSource::MaskPass, masks_view: None })
+                    })
+                    .collect();
+
+                per_mask.insert(layer, (mask.views, views));
             }
 
+            let per_surface: Vec<_> = draw
+                .views
+                .iter()
+                .map(|view| prepare_view(view, target, jitter, render::ClipContext { masks: render::clip::MaskSource::Surface(mask_layers), masks_view }))
+                .collect();
+
             prepared.push(per_surface);
+            prepared_masks.push(per_mask);
         }
 
         // 6. 描画（渡されたサーフェスごと）→ アンチエイリアスの後処理
         let mut presented = Vec::new();
 
-        for (draw, per_surface) in surfaces.iter().zip(&prepared) {
+        for ((draw, per_surface), per_mask) in surfaces.iter().zip(&prepared).zip(&prepared_masks) {
             // end_frame の最初に確かめたため、必ずある
             let surface = self.surfaces.get_mut(draw.surface.0).expect("存在しない SurfaceId です");
             let Some(acquired) = surface.acquire() else { continue };
+
+            // マスク：消してから、渡された DrawView を描く（§10 切り取り）
+            if let Some(textures) = surface.masks.textures() {
+                for (layer, layer_view) in textures.layer_views.iter().enumerate() {
+                    let draws = per_mask.get(&(layer as u32));
+                    let pass_count = draws.map_or(1, |(views, _)| views.len().max(1));
+
+                    for index in 0..pass_count {
+                        let (view, resolve_target) = match &textures.multisampled {
+                            Some(multisampled) => (multisampled, Some(layer_view)),
+                            None => (layer_view, None),
+                        };
+                        let load = if index == 0 { wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT) } else { wgpu::LoadOp::Load };
+                        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("Lonas mask"),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view,
+                                depth_slice: None,
+                                resolve_target,
+                                ops: wgpu::Operations { load, store: wgpu::StoreOp::Store },
+                            })],
+                            depth_stencil_attachment: None,
+                            timestamp_writes: None,
+                            occlusion_query_set: None,
+                            multiview_mask: None,
+                        });
+
+                        if let Some((views, prepared)) = draws
+                            && let (Some(view), Some(Some(prepared))) = (views.get(index), prepared.get(index))
+                        {
+                            let manager = draw_managers[index_of[&view.manager]].core();
+                            self.renderer.draw(&mut pass, &self.heap, manager, prepared);
+                        }
+                    }
+                }
+            }
             let recreated = surface.prepare_targets(&self.device, motion_format);
             let history_valid = !recreated && !surface.history_invalidated;
             let format = surface.format();
@@ -605,6 +729,11 @@ impl GpuContext {
     }
 
     #[cfg(test)]
+    pub(crate) fn surface_masks(&self, surface: SurfaceId) -> &mask::SurfaceMasks {
+        &self.surface(surface).masks
+    }
+
+    #[cfg(test)]
     pub(crate) fn read_pixels(&self, surface: SurfaceId) -> Vec<[u8; 4]> {
         self.surface(surface).read_pixels(&self.device, &self.queue)
     }
@@ -711,7 +840,7 @@ mod tests {
     }
 
     fn draw(surface: SurfaceId) -> SurfaceDraw<'static> {
-        SurfaceDraw { surface, clear_color: Some(Color::new(1.0, 0.0, 0.0, 1.0)), views: &[] }
+        SurfaceDraw { surface, clear_color: Some(Color::new(1.0, 0.0, 0.0, 1.0)), views: &[], masks: &[] }
     }
 
     #[test]
@@ -765,7 +894,7 @@ mod tests {
         // 一度だけでなく、以降のフレームも毎回 Err を返す。begin_frame はそのまま使える
         for _ in 0..2 {
             gpu.begin_frame();
-            let green = SurfaceDraw { surface, clear_color: Some(Color::new(0.0, 1.0, 0.0, 1.0)), views: &[] };
+            let green = SurfaceDraw { surface, clear_color: Some(Color::new(0.0, 1.0, 0.0, 1.0)), views: &[], masks: &[] };
 
             match gpu.end_frame(&mut resources, &[green], &mut []) {
                 Err(LonasError::DeviceLost { reason }) => assert_eq!(reason, "テストで失わせた"),

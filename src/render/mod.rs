@@ -1,6 +1,7 @@
 // 描画（§10）：シェーダー・パイプライン・Compute のパス・描画のパス・テクスチャアトラス・uniform
 
 pub(crate) mod antialiasing;
+pub(crate) mod clip;
 pub(crate) mod frame;
 pub(crate) mod pipeline;
 #[cfg(test)]
@@ -57,6 +58,17 @@ pub(crate) struct Renderer {
     strides: Strides,
     // シェーダーを指定していない Object を描かない警告を、一度だけ出す
     warned_missing_shader: HashSet<crate::object::instance_slots::ObjectId>,
+    // 切り取りの警告（Object ごとに一度だけ）
+    warned_clip: HashSet<(crate::object::instance_slots::ObjectId, &'static str)>,
+    // マスクを使わない描画に置く、透明な 1 画素（§10 切り取り）
+    empty_masks: wgpu::TextureView,
+}
+
+// 描画のパスが読むマスク（§10 切り取り）
+pub(crate) struct ClipContext<'a> {
+    pub masks: clip::MaskSource<'a>,
+    // シェーダーの masks の場所に置く画像。None なら透明な 1 画素
+    pub masks_view: Option<&'a wgpu::TextureView>,
 }
 
 // 1 つの DrawManager* の、そのフレームの描画（end_frame の 5 と 6 の間で持ち回る）
@@ -67,6 +79,8 @@ pub(crate) struct PreparedDraw {
     surface: SurfaceId,
     // シェーダーごとのバインドグループ（uniform の配列がシェーダーごとのため）
     user_bind_groups: HashMap<ShaderId, Vec<wgpu::BindGroup>>,
+    // まとまりごとの set_scissor_rect の範囲（x, y, 幅, 高さ）。幅か高さが 0 なら描かない（§10 切り取り）
+    scissors: Vec<[u32; 4]>,
 }
 
 impl Renderer {
@@ -106,6 +120,8 @@ impl Renderer {
                 params: align(size_of::<frame::GpuParams>() as u64),
             },
             warned_missing_shader: HashSet::new(),
+            warned_clip: HashSet::new(),
+            empty_masks: crate::gpu::mask::empty_masks(device),
         }
     }
 
@@ -130,7 +146,7 @@ impl Renderer {
                 ResourceChange::TextureAdded(id) => {
                     // 転送した後、ResourceManager 側の画像は捨てる（§11 GPU との分担）
                     if let Some(data) = resources.take_texture_data(id) {
-                        self.atlas.add(device, queue, id.slot(), &data);
+                        self.atlas.add(device, queue, id.slot(), resources.texture_placement(id), &data);
                     }
                 }
                 ResourceChange::TextureUpdated(id) => {
@@ -164,6 +180,8 @@ impl Renderer {
         cameras: &[Option<CameraFrame>],
         camera_slots: &[u32],
         target: TargetFormat,
+        target_size: (u32, u32),
+        clip: ClipContext<'_>,
         frame: u64,
     ) -> Option<PreparedDraw> {
         let mut shaders = Vec::with_capacity(manager.draw_commands.len());
@@ -198,11 +216,21 @@ impl Renderer {
             .zip(&shaders)
             .map(|(command, &shader)| frame::pipeline_key(command, manager, shader, target))
             .collect();
-        let plan = FramePlan::build(manager, heap, PlanInput { commands: &manager.draw_commands, keys: &keys, camera_slots });
+        let (clip_indices, clip_table) = clip::build_clips(&manager.draw_commands, cameras, camera_slots, &clip.masks, &mut self.warned_clip);
+        let plan = FramePlan::build(manager, heap, PlanInput { commands: &manager.draw_commands, keys: &keys, camera_slots, clip_indices: &clip_indices });
 
         if plan.is_empty() {
             return None;
         }
+
+        let scissors = plan
+            .batches
+            .iter()
+            .map(|batch| match batch.clip_rect {
+                Some(rect) => clip::scissor(rect, cameras.get(batch.camera as usize).and_then(Option::as_ref), target_size),
+                None => [0, 0, target_size.0, target_size.1],
+            })
+            .collect();
 
         for batch in &plan.batches {
             let shader = &self.shaders[&batch.key.shader];
@@ -220,6 +248,8 @@ impl Renderer {
         let resources = manager.surface_resources(device, surface, frame);
 
         frame::record_compute(device, queue, encoder, &self.culling, resources, &plan, cameras, instance_buffer, dimension, &self.strides);
+        resources.clips.ensure(device, (clip_table.len() * size_of::<clip::GpuClip>()) as u64);
+        queue.write_buffer(&resources.clips.buffer, 0, bytemuck::cast_slice(&clip_table));
 
         #[cfg(test)]
         {
@@ -227,14 +257,15 @@ impl Renderer {
         }
 
         let mut user_bind_groups = HashMap::new();
+        let masks_view = clip.masks_view.unwrap_or(&self.empty_masks);
 
         for batch in &plan.batches {
             user_bind_groups
                 .entry(batch.key.shader)
-                .or_insert_with(|| self.user_bind_groups(device, resources, heap, instance_space, manager_id, batch.key.shader));
+                .or_insert_with(|| self.user_bind_groups(device, resources, heap, instance_space, manager_id, batch.key.shader, masks_view));
         }
 
-        Some(PreparedDraw { plan, layout_space, surface, user_bind_groups })
+        Some(PreparedDraw { plan, layout_space, surface, user_bind_groups, scissors })
     }
 
     // 準備した描画を、描画のパスに記録する（end_frame の 6）
@@ -245,7 +276,13 @@ impl Renderer {
         pass.set_vertex_buffer(0, vertices.slice(..));
         pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
 
-        for batch in &prepared.plan.batches {
+        for (batch, scissor) in prepared.plan.batches.iter().zip(&prepared.scissors) {
+            // 切り取りの四角が画面の外なら描かない（§10 切り取り）
+            if scissor[2] == 0 || scissor[3] == 0 {
+                continue;
+            }
+
+            pass.set_scissor_rect(scissor[0], scissor[1], scissor[2], scissor[3]);
             pass.set_pipeline(self.pipelines.get(&batch.key));
 
             for (group, bind_group) in prepared.user_bind_groups[&batch.key.shader].iter().enumerate() {
@@ -335,6 +372,7 @@ impl Renderer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn user_bind_groups(
         &self,
         device: &wgpu::Device,
@@ -343,6 +381,7 @@ impl Renderer {
         instance_space: SpaceKind,
         manager: ManagerId,
         shader: ShaderId,
+        masks: &wgpu::TextureView,
     ) -> Vec<wgpu::BindGroup> {
         let instances = heap.buffer(instance_space).expect("インスタンスのヒープがありません");
         // 前のフレームのインスタンス。TAA を使わないフレームは写していないため、現在と同じもの
@@ -373,6 +412,9 @@ impl Renderer {
             (b.glyph_atlas_rgba, wgpu::BindingResource::TextureView(self.glyph_atlas.rgba_view())),
             (b.glyph_sampler, wgpu::BindingResource::Sampler(self.glyph_atlas.sampler())),
             (b.glyph_rects, self.glyph_atlas.rects().as_entire_binding()),
+            (b.clips, resources.clips.buffer.as_entire_binding()),
+            (b.instance_clips, resources.instance_clips.buffer.as_entire_binding()),
+            (b.masks, wgpu::BindingResource::TextureView(masks)),
         ];
 
         self.user_layouts
@@ -431,6 +473,7 @@ fn create_culling(device: &wgpu::Device) -> Culling {
             storage(4, false),
             storage(5, false),
             storage(6, false),
+            storage(8, false),
             wgpu::BindGroupLayoutEntry {
                 binding: 7,
                 visibility: wgpu::ShaderStages::COMPUTE,

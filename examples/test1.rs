@@ -258,6 +258,9 @@ impl TestApplication {
                 glyph_atlas_rgba: BindingSlot { group: 1, binding: 4 },
                 glyph_sampler: BindingSlot { group: 1, binding: 5 },
                 glyph_rects: BindingSlot { group: 1, binding: 6 },
+                clips: BindingSlot { group: 0, binding: 3 },
+                instance_clips: BindingSlot { group: 0, binding: 4 },
+                masks: BindingSlot { group: 1, binding: 7 },
             },
             coordinate_system: CoordinateSystemConfig {
                 origin_2d: Origin2D::TopLeft,
@@ -293,12 +296,14 @@ impl TestApplication {
 
         // 環境に起因するエラーは Result（§11 エラーの方針）
         let bindings = config.bindings;
+        let texture_atlas = config.texture_atlas;
         let (mut gpu, main_surface) = GpuContext::new(window, width, height, config)?;
 
         // シェーダー・テクスチャの登録は GPU に触れない。反映は end_frame（§11 ResourceManager）
         // ResourceManager がグリフを作るための設定（§13 CPU 側の設定）
         let mut resource_manager = ResourceManager::new(ResourceConfig {
             bindings, // LonasConfig::bindings と同じ値
+            texture_atlas, // LonasConfig::texture_atlas と同じ値。満ちたら register_texture が Err
             text: TextConfig {
                 sdf_em_size: 48,
                 sdf_range: 8.0,
@@ -449,6 +454,7 @@ impl TestApplication {
             surface: self.main_surface,
             clear_color: Some(Color::new(0.1, 0.1, 0.12, 1.0)),
             views: &[DrawView::new(&self.draw_manager_3d), DrawView::new(&self.draw_manager_2d)],
+            masks: &[],
         }], &mut [&mut self.draw_manager_3d, &mut self.draw_manager_2d])
     }
 

@@ -90,7 +90,7 @@ fn draw(scene: &mut Scene, objects: &mut [(&mut Object2D, &TextLayout)], positio
 
     scene
         .gpu
-        .end_frame(&mut scene.resources, &[SurfaceDraw { surface: scene.surface, clear_color: Some(Color::BLACK), views: &[DrawView::new(&scene.manager)] }], &mut [&mut scene.manager])
+        .end_frame(&mut scene.resources, &[SurfaceDraw { surface: scene.surface, clear_color: Some(Color::BLACK), views: &[DrawView::new(&scene.manager)], masks: &[] }], &mut [&mut scene.manager])
         .unwrap();
 
     scene.gpu.read_pixels(scene.surface)
@@ -217,7 +217,7 @@ fn evicted_glyph_is_placed_again_without_rewriting_vertices() {
         .count();
     scene
         .gpu
-        .end_frame(&mut scene.resources, &[SurfaceDraw { surface: scene.surface, clear_color: Some(Color::BLACK), views: &[DrawView::new(&scene.manager)] }], &mut [&mut scene.manager])
+        .end_frame(&mut scene.resources, &[SurfaceDraw { surface: scene.surface, clear_color: Some(Color::BLACK), views: &[DrawView::new(&scene.manager)], masks: &[] }], &mut [&mut scene.manager])
         .unwrap();
     let after = scene.gpu.read_pixels(scene.surface);
 

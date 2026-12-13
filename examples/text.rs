@@ -163,6 +163,7 @@ impl State {
                 // 影は字の色の 0.25 倍で暗くなるため、暗すぎない背景にする
                 clear_color: Some(Color::rgb(0.45, 0.5, 0.55)),
                 views: &[DrawView::new(&self.manager_3d), DrawView::new(&self.manager_2d)],
+                masks: &[],
             }], &mut [&mut self.manager_3d, &mut self.manager_2d])
             .expect("GPU のデバイスが失われました");
     }

@@ -174,7 +174,7 @@ mod with_feature {
                     method,
                 });
                 object.end(&mut manager);
-                gpu.end_frame(&mut resources, &[SurfaceDraw { surface, clear_color: Some(Color::BLACK), views: &[DrawView::new(&manager)] }], &mut [&mut manager])
+                gpu.end_frame(&mut resources, &[SurfaceDraw { surface, clear_color: Some(Color::BLACK), views: &[DrawView::new(&manager)], masks: &[] }], &mut [&mut manager])
                     .unwrap();
 
                 // 「l」の縦線の真ん中あたりの 1 行

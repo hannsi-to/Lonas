@@ -30,6 +30,10 @@ pub enum LonasError {
     IncompatibleShader { message: String },
     // update_texture_rgba のバイト列の長さが、登録した大きさ（幅 × 高さ × 4）と違う
     TextureSizeMismatch { width: u32, height: u32, len: usize },
+    // 画像が余白を含めてアトラスの 1 レイヤー（size × size）に収まらない（§11 容量を超えた場合）
+    TextureTooLarge { width: u32, height: u32, max: u32 },
+    // アトラスが max_layers まで満ちていて、画像を置く場所がない（§11 容量を超えた場合）
+    TextureAtlasFull { width: u32, height: u32 },
     #[cfg(feature = "image")]
     ImageDecode(image::ImageError),
     // フォントとして読めない（§13 フォントの登録）
@@ -61,6 +65,12 @@ impl fmt::Display for LonasError {
                 "テクスチャの中身の長さが大きさと合いません（{width}×{height} の RGBA は {} バイト、渡したのは {len} バイト）",
                 *width as u64 * *height as u64 * 4,
             ),
+            LonasError::TextureTooLarge { width, height, max } => {
+                write!(f, "テクスチャ（{width}×{height}）が、余白を含めてアトラスの 1 レイヤー（{max}×{max}）に収まりません")
+            }
+            LonasError::TextureAtlasFull { width, height } => {
+                write!(f, "テクスチャアトラスが満ちていて、テクスチャ（{width}×{height}）を置けません（max_layers まで使っています）")
+            }
             #[cfg(feature = "image")]
             LonasError::ImageDecode(error) => write!(f, "画像を読み込めません: {error}"),
             #[cfg(feature = "text")]

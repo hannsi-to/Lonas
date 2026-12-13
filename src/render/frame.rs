@@ -14,11 +14,13 @@ use crate::resource::ShaderId;
 const FLAG_CULL: u32 = 1;
 const FLAG_BUCKET_SORT: u32 = 2;
 const FLAG_TRANSPARENT: u32 = 4;
+// 2D の切り取りの四角（clip_rect）で、外に丸ごと出ているインスタンスを省く
+const FLAG_CLIP_RECT: u32 = 8;
 const WORKGROUP_SIZE: u32 = 256;
 // DrawIndexedIndirectArgs の大きさ
 const ARGS_SIZE: u64 = 20;
 
-// cull.wgsl の ObjectData（64 バイト）
+// cull.wgsl の ObjectData（80 バイト）
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
 pub(crate) struct GpuObject {
@@ -33,7 +35,11 @@ pub(crate) struct GpuObject {
     pub bounds: [f32; 4],
     pub flags: u32,
     pub sort_base: u32,
-    pub _pad: [u32; 2],
+    // 切り取りの表の番号（§10 切り取り）。インスタンスごとの切り取りの番号に書く
+    pub clip: u32,
+    pub _pad: u32,
+    // 切り取りの四角（x・y が小さい方の角と大きい方の角）。FLAG_CLIP_RECT の時だけ使う
+    pub clip_rect: [f32; 4],
 }
 
 // cull.wgsl の CameraCull（80 バイト）
@@ -62,15 +68,17 @@ pub(crate) struct GpuParams {
     j: u32,
 }
 
-const _: () = assert!(size_of::<GpuObject>() == 64);
+const _: () = assert!(size_of::<GpuObject>() == 80);
 const _: () = assert!(size_of::<GpuCameraCull>() == 80);
 const _: () = assert!(size_of::<GpuParams>() == 48);
 
 // 1 回の multi_draw_indexed_indirect
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub(crate) struct Batch {
     pub key: PipelineKey,
     pub camera: u32,
+    // 切り取りの四角（2D の clip_rect）。同じ四角どうしだけをまとめ、set_scissor_rect で切る（§10 切り取り）
+    pub clip_rect: Option<crate::math::Rect>,
     pub args_start: u32,
     pub args_count: u32,
 }
@@ -101,6 +109,8 @@ pub(crate) struct PlanInput<'a> {
     pub commands: &'a [DrawCommand],
     pub keys: &'a [Option<PipelineKey>],
     pub camera_slots: &'a [u32],
+    // 描画コマンドごとの切り取りの表の番号（§10 切り取り）
+    pub clip_indices: &'a [u32],
 }
 
 impl FramePlan {
@@ -114,6 +124,10 @@ impl FramePlan {
         };
         let object_of = |index: usize, flags: u32| {
             let command = &input.commands[index];
+            let (clip_flag, clip_rect) = match command.clip.rect {
+                Some(rect) => (FLAG_CLIP_RECT, [rect.x, rect.y, rect.right(), rect.bottom()]),
+                None => (0, [0.0; 4]),
+            };
 
             GpuObject {
                 instance_base: heap.offset(instance_space, command.instance) as u32,
@@ -123,7 +137,9 @@ impl FramePlan {
                 base_vertex: heap.offset(SpaceKind::Vertex(manager.layout), command.vertex) as i32,
                 camera: input.camera_slots[index],
                 bounds: command.bounds,
-                flags: flags | if manager.culling { FLAG_CULL } else { 0 },
+                flags: flags | clip_flag | if manager.culling { FLAG_CULL } else { 0 },
+                clip: input.clip_indices[index],
+                clip_rect,
                 ..GpuObject::default()
             }
         };
@@ -158,6 +174,7 @@ impl FramePlan {
         for &i in &opaque_order {
             let key = input.keys[i].unwrap();
             let camera = input.camera_slots[i];
+            let clip_rect = input.commands[i].clip.rect;
             let mut object = object_of(i, bucket);
 
             object.order_base = plan.order_len;
@@ -166,8 +183,8 @@ impl FramePlan {
             plan.objects.push(object);
 
             match plan.batches.last_mut() {
-                Some(batch) if batch.key == key && batch.camera == camera => batch.args_count += 1,
-                _ => plan.batches.push(Batch { key, camera, args_start: plan.args_len, args_count: 1 }),
+                Some(batch) if batch.key == key && batch.camera == camera && batch.clip_rect == clip_rect => batch.args_count += 1,
+                _ => plan.batches.push(Batch { key, camera, clip_rect, args_start: plan.args_len, args_count: 1 }),
             }
 
             plan.args_len += 1;
@@ -204,6 +221,7 @@ impl FramePlan {
                 plan.batches.push(Batch {
                     key: input.keys[first].unwrap(),
                     camera: input.camera_slots[first],
+                    clip_rect: None,
                     args_start: plan.args_len,
                     args_count: item_count,
                 });
@@ -300,7 +318,7 @@ impl GrowBuffer {
         Self { buffer: create(device, label, 256, usage), usage, label }
     }
 
-    fn ensure(&mut self, device: &wgpu::Device, size: u64) {
+    pub(crate) fn ensure(&mut self, device: &wgpu::Device, size: u64) {
         if self.buffer.size() < size {
             self.buffer = create(device, self.label, size.next_power_of_two(), self.usage);
         }
@@ -323,6 +341,9 @@ pub(crate) struct DrawResources {
     pub params: GrowBuffer,
     // 前のフレームのカメラ（TAA の動きのベクトル用、§11 シェーダーとの約束事）
     pub previous_cameras: GrowBuffer,
+    // 切り取り（§10 切り取り）：物ごとの表と、インスタンスごとの番号（order と同じ並び）
+    pub clips: GrowBuffer,
+    pub instance_clips: GrowBuffer,
     pub(crate) last_camera_bytes: Vec<u8>,
     // テストで、そのフレームのまとまり（引数の先頭と数）を確かめる
     #[cfg(test)]
@@ -343,6 +364,8 @@ impl DrawResources {
             values: GrowBuffer::new(device, "Lonas sort values", U::STORAGE),
             params: GrowBuffer::new(device, "Lonas cull params", U::UNIFORM | U::COPY_DST),
             previous_cameras: GrowBuffer::new(device, "Lonas previous cameras", U::UNIFORM | U::COPY_DST),
+            clips: GrowBuffer::new(device, "Lonas clips", U::STORAGE | U::COPY_DST),
+            instance_clips: GrowBuffer::new(device, "Lonas instance clips", U::STORAGE),
             last_camera_bytes: Vec::new(),
             #[cfg(test)]
             last_batches: Vec::new(),
@@ -396,6 +419,7 @@ pub(crate) fn record_compute(
     resources.cameras.ensure(device, camera_bytes.len() as u64);
     resources.camera_culls.ensure(device, (culls.len() * size_of::<GpuCameraCull>()) as u64);
     resources.order.ensure(device, plan.order_len as u64 * 4);
+    resources.instance_clips.ensure(device, plan.order_len as u64 * 4);
     resources.args.ensure(device, plan.args_len as u64 * ARGS_SIZE);
     resources.keys.ensure(device, plan.padded_max as u64 * 4);
     resources.values.ensure(device, plan.padded_max as u64 * 4);
@@ -431,6 +455,7 @@ pub(crate) fn record_compute(
                     size: wgpu::BufferSize::new(size_of::<GpuParams>() as u64),
                 }),
             },
+            entry(8, &resources.instance_clips.buffer),
         ],
     });
 
@@ -465,6 +490,8 @@ pub(crate) struct TargetFormat {
     pub color: wgpu::TextureFormat,
     pub sample_count: u32,
     pub motion: Option<wgpu::TextureFormat>,
+    // マスクに描く（§10 切り取り）
+    pub mask: bool,
 }
 
 pub(crate) fn pipeline_key(command: &DrawCommand, manager: &DrawManagerCore, shader: Option<ShaderId>, target: TargetFormat) -> Option<PipelineKey> {
@@ -486,6 +513,7 @@ pub(crate) fn pipeline_key(command: &DrawCommand, manager: &DrawManagerCore, sha
         color_format: target.color,
         sample_count: target.sample_count,
         motion: target.motion,
+        mask: target.mask,
     })
 }
 

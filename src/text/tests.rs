@@ -4,6 +4,7 @@
 use super::layout::segments_for_tests;
 use super::*;
 use crate::error::LonasError;
+use crate::math::Vector2f;
 use crate::resource::{FontId, ResourceConfig, ResourceManager};
 
 const LATIN: &[u8] = include_bytes!("../../tests/fonts/Cantarell-Regular.ttf");
@@ -300,6 +301,110 @@ fn newlines_make_rows() {
     assert_eq!(layout.glyphs().len(), 1);
     // 空の文字列も 1 行
     assert_eq!(resources.layout_text(&style, &Formatted::new()).rows().len(), 1);
+}
+
+// ---- カーソルと押した所 ----
+
+#[test]
+fn caret_rect_is_before_each_cluster_and_at_row_ends() {
+    let Fonts { resources, latin, .. } = fonts();
+    let layout = resources.layout_text(&style(vec![FontFamily::new(latin)], None), &parse("ab\ncd"));
+    let glyphs = layout.glyphs();
+    let rows = layout.rows();
+
+    // 字の前：グリフの原点の x、高さは行の上端〜下端
+    let a = layout.caret_rect(0);
+    assert_near(a.x, glyphs[0].position.x);
+    assert_near(a.y, rows[0].top);
+    assert_near(a.height, rows[0].bottom - rows[0].top);
+    assert_eq!(a.width, 0.0);
+    assert_near(layout.caret_rect(1).x, glyphs[1].position.x);
+
+    // 行の終わり（改行の前）は最後の字の後ろ
+    let end = layout.caret_rect(2);
+    assert_near(end.x, glyphs[1].position.x + glyphs[1].advance);
+    assert_near(end.y, rows[0].top);
+
+    // 改行の後ろは次の行の頭。文字列の長さを超えたら終わり
+    let c = layout.caret_rect(3);
+    assert_near(c.x, 0.0);
+    assert_near(c.y, rows[1].top);
+    assert_eq!(layout.caret_rect(100), layout.caret_rect(5));
+    assert_near(layout.caret_rect(5).x, glyphs[3].position.x + glyphs[3].advance);
+}
+
+#[test]
+fn caret_rect_snaps_inside_a_cluster_and_handles_empty_rows() {
+    let Fonts { resources, japanese, .. } = fonts();
+    let text = "あい\n\n";
+    let layout = resources.layout_text(&style(vec![FontFamily::new(japanese)], None), &parse(text));
+
+    // "あ" は 3 バイト。途中のバイトは字の前に置く
+    assert_eq!(layout.caret_rect(1), layout.caret_rect(0));
+    assert_eq!(layout.caret_rect(4), layout.caret_rect(3));
+    // 空の行（2 行目）と、末尾の改行の後ろの空の行（3 行目）
+    assert_eq!(layout.rows().len(), 3);
+    assert_near(layout.caret_rect(7).y, layout.rows()[1].top);
+    assert_near(layout.caret_rect(8).y, layout.rows()[2].top);
+    assert_near(layout.caret_rect(8).x, 0.0);
+}
+
+#[test]
+fn caret_rect_moves_to_the_next_row_at_a_wrap() {
+    let Fonts { resources, latin, .. } = fonts();
+    let text = "aaa aaa";
+    let single = resources.layout_text(&style(vec![FontFamily::new(latin)], None), &Formatted::plain("aaa"));
+    let layout = resources.layout_text(&style(vec![FontFamily::new(latin)], Some(single.size().x + 1.0)), &Formatted::plain(text));
+
+    // "aaa " の後ろ（4）は次の行の頭
+    let wrapped = layout.caret_rect(4);
+    assert_near(wrapped.x, 0.0);
+    assert_near(wrapped.y, layout.rows()[1].top);
+    // 空白の前（3）は 1 行目
+    assert_near(layout.caret_rect(3).y, layout.rows()[0].top);
+}
+
+#[test]
+fn hit_test_returns_the_nearest_gap() {
+    let Fonts { resources, latin, .. } = fonts();
+    let layout = resources.layout_text(&style(vec![FontFamily::new(latin)], None), &parse("ab\ncd"));
+    let glyphs = layout.glyphs();
+    let rows = layout.rows();
+    let middle_y = (rows[0].top + rows[0].bottom) / 2.0;
+    let b = glyphs[1].position.x;
+
+    // "b" の左半分なら "b" の前、右半分なら後ろ
+    assert_eq!(layout.hit_test(Vector2f::new(b + glyphs[1].advance * 0.4, middle_y)), 1);
+    assert_eq!(layout.hit_test(Vector2f::new(b + glyphs[1].advance * 0.6, middle_y)), 2);
+    // 行の左右の外
+    assert_eq!(layout.hit_test(Vector2f::new(-50.0, middle_y)), 0);
+    assert_eq!(layout.hit_test(Vector2f::new(500.0, middle_y)), 2);
+    // 2 行目。行より下も最後の行、1 行目より上は 1 行目
+    assert_eq!(layout.hit_test(Vector2f::new(-1.0, rows[1].top + 1.0)), 3);
+    assert_eq!(layout.hit_test(Vector2f::new(500.0, 1000.0)), 5);
+    assert_eq!(layout.hit_test(Vector2f::new(-1.0, -1000.0)), 0);
+
+    // hit_test で得た位置の caret_rect は、押した所の近く
+    for byte in 0..=5 {
+        let caret = layout.caret_rect(byte);
+        assert_eq!(layout.hit_test(Vector2f::new(caret.x, caret.y + caret.height / 2.0)), byte);
+    }
+}
+
+#[test]
+fn caret_follows_align() {
+    let Fonts { resources, latin, .. } = fonts();
+    let mut centered = style(vec![FontFamily::new(latin)], None);
+    centered.align = TextAlign::Center;
+    let layout = resources.layout_text(&centered, &parse("abcd\nab"));
+    let rows = layout.rows();
+
+    assert_near(layout.caret_rect(5).x, rows[1].x);
+    assert_near(layout.caret_rect(7).x, rows[1].x + rows[1].width);
+    // 空の文字列は 1 行で、どこを押しても 0
+    let empty = resources.layout_text(&centered, &Formatted::new());
+    assert_eq!(empty.hit_test(Vector2f::new(10.0, 10.0)), 0);
+    assert_near(empty.caret_rect(0).x, 0.0);
 }
 
 // ---- 行の高さ・揃え ----
