@@ -288,6 +288,13 @@ impl GpuContext {
             panic!("begin_frame の前に end_frame が呼ばれました");
         }
 
+        // register_shader の約束事の検査は ResourceConfig::bindings で行うため、同じ値でなければ誤用（§11 ResourceManager）
+        assert_eq!(
+            resource_manager.bindings(),
+            &self.config.bindings,
+            "ResourceConfig::bindings が LonasConfig::bindings と違います。同じ値を渡してください",
+        );
+
         let mut seen = HashSet::new();
 
         // 別の GpuContext の、または削除済みの SurfaceId は、GPU の処理を始める前に panic する（§9 誤用時は panic）

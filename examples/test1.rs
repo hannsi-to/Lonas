@@ -292,11 +292,13 @@ impl TestApplication {
         };
 
         // 環境に起因するエラーは Result（§11 エラーの方針）
+        let bindings = config.bindings;
         let (mut gpu, main_surface) = GpuContext::new(window, width, height, config)?;
 
         // シェーダー・テクスチャの登録は GPU に触れない。反映は end_frame（§11 ResourceManager）
         // ResourceManager がグリフを作るための設定（§13 CPU 側の設定）
         let mut resource_manager = ResourceManager::new(ResourceConfig {
+            bindings, // LonasConfig::bindings と同じ値
             text: TextConfig {
                 sdf_em_size: 48,
                 sdf_range: 8.0,

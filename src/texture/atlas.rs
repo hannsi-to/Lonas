@@ -96,7 +96,23 @@ impl Atlas {
                 self.packer.allocate(data.width, data.height).expect("レイヤーを増やした後も配置できません")
             }
         };
-        let padded = pad_with_edges(data, &placement);
+
+        self.upload(device, queue, &placement, data);
+        self.placements.insert(slot, placement);
+        self.write_rect(device, queue, slot);
+    }
+
+    // 同じ大きさの新しい中身を、同じ場所に書き直す（update_texture_rgba）。配置と texture_rects の表は変わらない
+    pub(crate) fn update(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, slot: u32, data: &TextureData) {
+        let placement = *self.placements.get(&slot).expect("アトラスに置いていないテクスチャの中身を替えようとしました");
+
+        assert_eq!((placement.width, placement.height), (data.width, data.height), "テクスチャの中身の大きさが配置と違います");
+        self.upload(device, queue, &placement, data);
+    }
+
+    // 余白を付けて転送し、ミップマップを作る
+    fn upload(&self, device: &wgpu::Device, queue: &wgpu::Queue, placement: &Placement, data: &TextureData) {
+        let padded = pad_with_edges(data, placement);
 
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
@@ -118,14 +134,11 @@ impl Atlas {
             let mut encoder = device.create_command_encoder(&Default::default());
 
             for level in 1..self.mip_level_count {
-                self.mipmap.generate(device, &mut encoder, &self.texture, &placement, level);
+                self.mipmap.generate(device, &mut encoder, &self.texture, placement, level);
             }
 
             queue.submit([encoder.finish()]);
         }
-
-        self.placements.insert(slot, placement);
-        self.write_rect(device, queue, slot);
     }
 
     // 空いた場所は同じ棚の中で再利用する。表の値は番号が再利用されるまで残す（§11 UV の変換）

@@ -7,8 +7,11 @@ mod texture;
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use crate::config::BindingConfig;
 use crate::error::LonasError;
-use shader::{CheckedShader, ShaderReflection, check_wgsl};
+use crate::vertex::VertexLayout;
+use crate::wgsl::Dimension;
+use shader::{CheckedShader, ShaderReflection, check_conventions, check_fits, check_wgsl};
 use crate::slots::{SlotId, Slots};
 #[cfg(feature = "text")]
 use crate::text::bitmap::{BitmapCache, BitmapGlyph, BitmapKey, DistanceSettings};
@@ -31,9 +34,11 @@ pub struct TextureId(SlotId);
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct FontId(SlotId);
 
-// ResourceManager::new に渡す設定（§13 CPU 側の設定）。LonasConfig と同じく既定値を設けない（§3）
+// ResourceManager::new に渡す設定（§11 ResourceManager・§13 CPU 側の設定）。LonasConfig と同じく既定値を設けない（§3）
 #[derive(Clone, Debug, PartialEq)]
 pub struct ResourceConfig {
+    // LonasConfig::bindings と同じ値。register_shader の約束事の検査と shader_uniform_size に使う。違えば end_frame で panic
+    pub bindings: BindingConfig,
     #[cfg(feature = "text")]
     pub text: TextConfig,
 }
@@ -57,6 +62,8 @@ pub(crate) enum ResourceChange {
     ShaderAdded(ShaderId),
     ShaderRemoved(ShaderId),
     TextureAdded(TextureId),
+    // 同じ大きさで中身を替えた（update_texture_rgba）。アトラス上の同じ場所に書き直す
+    TextureUpdated(TextureId),
     TextureRemoved(TextureId),
 }
 
@@ -75,6 +82,7 @@ struct TextureEntry {
 
 pub struct ResourceManager {
     id: u32,
+    bindings: BindingConfig,
     shaders: Slots<ShaderEntry>,
     textures: Slots<TextureEntry>,
     #[cfg(feature = "text")]
@@ -101,7 +109,6 @@ pub struct ResourceManager {
 
 impl ResourceManager {
     // 値が不正なら panic（§13 CPU 側の設定）
-    #[cfg_attr(not(feature = "text"), allow(unused_variables))] // text feature を外すと設定の項目がない
     pub fn new(config: ResourceConfig) -> Self {
         #[cfg(feature = "text")]
         config.text.validate();
@@ -110,6 +117,7 @@ impl ResourceManager {
 
         Self {
             id,
+            bindings: config.bindings,
             shaders: Slots::new(id, 0),
             // 番号 0 はテクスチャ未指定（ピンク紫の画素）のために予約する
             textures: Slots::new(id, 1),
@@ -132,9 +140,15 @@ impl ResourceManager {
     }
 
     // WGSL を naga で検査する。誤りがあれば Err（位置を含むメッセージ）
+    // Lonas の約束事（入口の関数・頂点の要素・描画先の色・つなぐ場所）に合わなくても Err（§11 シェーダーとの約束事）
     // Lonas の struct を使う場合は lonas::wgsl::STRUCTS を先頭につなげる（§11 シェーダーとの約束事）
     pub fn register_shader(&mut self, source: &str) -> Result<ShaderId, LonasError> {
-        let CheckedShader { module, reflection } = check_wgsl(source)?;
+        let checked = check_wgsl(source)?;
+
+        check_conventions(&checked, &self.bindings)
+            .map_err(|message| LonasError::InvalidShader { message: format!("Lonas の約束事に合いません: {message}") })?;
+
+        let CheckedShader { module, reflection } = checked;
         let id = ShaderId(self.shaders.insert(ShaderEntry { source: source.to_owned(), module, reflection }));
 
         self.changes.push(ResourceChange::ShaderAdded(id));
@@ -153,6 +167,29 @@ impl ResourceManager {
         Ok(self.insert_texture(TextureData::from_rgba(width, height, bytes.to_vec())))
     }
 
+    // 同じ大きさのまま中身だけを替える（RGBA 各 8 ビット、sRGB の値）。アトラス上の場所・TextureId は変わらない
+    // バイト列の長さが登録した大きさ（幅 × 高さ × 4）と合わなければ Err で、何も変えない。反映は次の end_frame（§11 画像の形式）
+    pub fn update_texture_rgba(&mut self, id: TextureId, bytes: &[u8]) -> Result<(), LonasError> {
+        self.check_owner(id.0, "TextureId");
+        let entry = self.textures.get_mut(id.0).expect("登録解除済みの TextureId の中身を替えようとしました");
+        let expected = entry.width as u64 * entry.height as u64 * 4;
+
+        if bytes.len() as u64 != expected {
+            return Err(LonasError::TextureSizeMismatch { width: entry.width, height: entry.height, len: bytes.len() });
+        }
+
+        entry.pending = Some(TextureData::from_rgba(entry.width, entry.height, bytes.to_vec()));
+
+        // まだ GPU に置いていなければ、登録の時に新しい中身を置く。同じフレームに何度替えても書き直しは 1 回
+        let pending = [ResourceChange::TextureAdded(id), ResourceChange::TextureUpdated(id)];
+
+        if !self.changes.iter().any(|change| pending.contains(change)) {
+            self.changes.push(ResourceChange::TextureUpdated(id));
+        }
+
+        Ok(())
+    }
+
     // 呼んだ時点で ID を無効にする。無効な ID を使う Object* は end_frame で panic（§11 登録解除）
     pub fn unregister_shader(&mut self, id: ShaderId) {
         self.check_owner(id.0, "ShaderId");
@@ -167,6 +204,7 @@ impl ResourceManager {
     pub fn unregister_texture(&mut self, id: TextureId) {
         self.check_owner(id.0, "TextureId");
         self.textures.remove(id.0).expect("登録解除済みの TextureId を解除しました");
+        remove_pending(&mut self.changes, ResourceChange::TextureUpdated(id));
 
         if !remove_pending(&mut self.changes, ResourceChange::TextureAdded(id)) {
             self.changes.push(ResourceChange::TextureRemoved(id));
@@ -185,6 +223,19 @@ impl ResourceManager {
         let entry = self.texture_entry(id);
 
         (entry.width, entry.height)
+    }
+
+    // uniform の配列（BindingConfig::uniform の位置の var<storage, read> の配列）の要素の大きさ（バイト）。配列がなければ None
+    // uniform() に渡す型の大きさを、描く前に確かめるために使う（end_frame では 4 バイトの倍数に切り上げて比べる、§11 uniform の型の検査）
+    pub fn shader_uniform_size(&self, id: ShaderId) -> Option<u32> {
+        self.shader_entry(id).reflection.uniform_size(&self.bindings)
+    }
+
+    // そのシェーダーを、dimension の DrawManager*（VertexLayout は layout）の Object* に使えるかを調べる
+    // 合わなければ Err（Object* に使うと end_frame で panic する）。register_shader では使い道が分からないため調べない所（§11 シェーダーとの約束事）
+    pub fn shader_fits(&self, id: ShaderId, dimension: Dimension, layout: VertexLayout) -> Result<(), LonasError> {
+        check_fits(&self.shader_entry(id).reflection, &self.bindings, dimension, layout)
+            .map_err(|message| LonasError::IncompatibleShader { message })
     }
 
     // TrueType / OpenType のフォントを登録する。読めなければ Err（§13 フォントの登録）
@@ -318,6 +369,10 @@ impl ResourceManager {
 
     // ---- end_frame（GpuContext）が使う ----
 
+    pub(crate) fn bindings(&self) -> &BindingConfig {
+        &self.bindings
+    }
+
     pub(crate) fn owns_shader(&self, id: ShaderId) -> bool {
         id.0.owner == self.id
     }
@@ -388,6 +443,7 @@ impl ResourceConfig {
     // テスト用の設定
     pub(crate) fn for_tests() -> Self {
         Self {
+            bindings: crate::config::tests::sample_config().bindings,
             #[cfg(feature = "text")]
             text: TextConfig {
                 sdf_em_size: 48,
@@ -404,7 +460,45 @@ mod tests {
     use super::*;
     use crate::wgsl::STRUCTS;
 
-    const VALID: &str = "@vertex fn main() -> @builtin(position) vec4<f32> { return vec4(0.0); }";
+    const VALID: &str = "@vertex fn vs() -> @builtin(position) vec4<f32> { return vec4(0.0); }
+        @fragment fn fs() -> @location(0) vec4<f32> { return vec4(1.0); }";
+
+    // sample_config の BindingConfig（camera 0/0・instances 0/1・instance_order 0/2・atlas 1/0〜1/2・uniform 2/0）に合うシェーダー
+    const BINDINGS: &str = "
+        @group(0) @binding(0) var<uniform> camera: Camera;
+        @group(0) @binding(1) var<storage, read> instances: array<Instance2D>;
+        @group(0) @binding(2) var<storage, read> instance_order: array<u32>;
+        @group(1) @binding(0) var atlas: texture_2d_array<f32>;
+        @group(1) @binding(1) var atlas_sampler: sampler;
+        @group(1) @binding(2) var<storage, read> texture_rects: array<TextureRect>;
+        struct Wave { time: f32, offset: vec3<f32> }
+        @group(2) @binding(0) var<storage, read> uniforms: array<Wave>;
+        struct Out { @builtin(position) clip: vec4<f32>, @location(0) uv: vec2<f32> }
+    ";
+    const SPRITE: &str = "
+        @vertex fn vs(@location(0) position: vec3<f32>, @location(2) uv: vec2<f32>, @builtin(instance_index) i: u32) -> Out {
+            let inst = instances[instance_order[i]];
+            let wave = uniforms[inst.uniform_index];
+            return Out(camera.view_projection * vec4(position.xy + inst.position + wave.offset.xy, 0.0, 1.0), uv);
+        }
+        @fragment fn fs(input: Out) -> @location(0) vec4<f32> {
+            let rect = texture_rects[1];
+            return textureSample(atlas, atlas_sampler, rect.rect.xy + input.uv * rect.rect.zw, rect.layer);
+        }
+    ";
+
+    fn sprite() -> String {
+        format!("{STRUCTS}{BINDINGS}{SPRITE}")
+    }
+
+    fn register_error(source: &str) -> String {
+        let source = format!("{STRUCTS}{BINDINGS}{source}");
+
+        match ResourceManager::new(ResourceConfig::for_tests()).register_shader(&source) {
+            Ok(_) => panic!("Err になりませんでした:\n{source}"),
+            Err(error) => error.to_string(),
+        }
+    }
 
     fn pixels(width: u32, height: u32) -> Vec<u8> {
         vec![255; (width * height * 4) as usize]
@@ -515,5 +609,209 @@ mod tests {
 
         assert_eq!(resources.take_texture_data(id).unwrap().pixels, vec![255, 0, 0, 255]);
         assert!(resources.register_texture(&[1, 2, 3]).is_err());
+    }
+
+    // ---- §11 シェーダーとの約束事：register_shader で調べる所 ----
+
+    #[test]
+    fn conforming_shader_is_registered() {
+        let mut resources = ResourceManager::new(ResourceConfig::for_tests());
+
+        assert!(resources.register_shader(&sprite()).is_ok());
+        // 使わない宣言は BindingConfig にない場所でもよい（wgpu も見ない）
+        let unused = format!("{}@group(5) @binding(9) var<storage, read> spare: array<u32>;", sprite());
+        assert!(resources.register_shader(&unused).is_ok());
+        // compute の入口があってもよい
+        let compute = format!("{}@compute @workgroup_size(1) fn cs() {{}}", sprite());
+        assert!(resources.register_shader(&compute).is_ok());
+    }
+
+    #[test]
+    fn entry_points_must_be_one_vertex_and_one_fragment() {
+        let fs = "@fragment fn fs() -> @location(0) vec4<f32> { return vec4(1.0); }";
+        let vs = "@vertex fn vs() -> @builtin(position) vec4<f32> { return vec4(0.0); }";
+
+        assert!(register_error(vs).contains("@fragment の入口の関数がありません"));
+        assert!(register_error(fs).contains("@vertex の入口の関数がありません"));
+
+        let two = format!("{vs}{fs}@vertex fn vs2() -> @builtin(position) vec4<f32> {{ return vec4(0.0); }}");
+        assert!(register_error(&two).contains("@vertex の入口の関数が 2 つ以上"));
+    }
+
+    #[test]
+    fn vertex_inputs_follow_the_fixed_locations() {
+        let fs = "@fragment fn fs() -> @location(0) vec4<f32> { return vec4(1.0); }";
+
+        let location = format!("@vertex fn vs(@location(4) extra: vec4<f32>) -> @builtin(position) vec4<f32> {{ return extra; }}{fs}");
+        assert!(register_error(&location).contains("@location(4) は使えません"));
+
+        let integer = format!("@vertex fn vs(@location(1) color: vec4<u32>) -> @builtin(position) vec4<f32> {{ return vec4<f32>(color); }}{fs}");
+        assert!(register_error(&integer).contains("@location(1) は f32"));
+    }
+
+    #[test]
+    fn fragment_must_write_color_and_read_vertex_outputs() {
+        let vs = "@vertex fn vs() -> Out { return Out(vec4(0.0), vec2(0.0)); }";
+
+        let no_color = format!("{vs}@fragment fn fs() -> @location(1) vec4<f32> {{ return vec4(1.0); }}");
+        assert!(register_error(&no_color).contains("@location(0)（描画先の色）を書いていません"));
+
+        let integer = format!("{vs}@fragment fn fs() -> @location(0) vec4<u32> {{ return vec4(1u); }}");
+        assert!(register_error(&integer).contains("@location(0) は f32"));
+
+        let missing = format!("{vs}@fragment fn fs(@location(3) x: vec4<f32>) -> @location(0) vec4<f32> {{ return x; }}");
+        assert!(register_error(&missing).contains("@location(3) が、頂点シェーダーの出力と合いません"));
+
+        let other_type = format!("{vs}@fragment fn fs(@location(0) uv: vec3<f32>) -> @location(0) vec4<f32> {{ return vec4(uv, 1.0); }}");
+        assert!(register_error(&other_type).contains("@location(0) が、頂点シェーダーの出力と合いません"));
+    }
+
+    #[test]
+    fn bindings_must_match_the_binding_config() {
+        let shader = |declaration: &str, body: &str| {
+            format!(
+                "{declaration}
+                @vertex fn vs() -> @builtin(position) vec4<f32> {{ {body} return vec4(0.0); }}
+                @fragment fn fs() -> @location(0) vec4<f32> {{ return vec4(1.0); }}"
+            )
+        };
+        // BINDINGS と別の名前で宣言するため、STRUCTS だけをつなげて登録する
+        let error = |source: String| {
+            let source = format!("{STRUCTS}{source}");
+            ResourceManager::new(ResourceConfig::for_tests()).register_shader(&source).unwrap_err().to_string()
+        };
+
+        let unknown = shader("@group(4) @binding(0) var<storage, read> extra: array<u32>;", "_ = extra[0];");
+        assert!(error(unknown).contains("group 4, binding 0 は BindingConfig のどの場所でもありません"));
+
+        let camera = shader("@group(0) @binding(0) var<uniform> camera: vec4<f32>;", "_ = camera;");
+        assert!(error(camera).contains("camera（group 0, binding 0）"));
+
+        let instances = shader("@group(0) @binding(1) var<storage, read> instances: array<vec4<f32>>;", "_ = instances[0];");
+        assert!(error(instances).contains("instances（group 0, binding 1）"));
+
+        let writable = shader("@group(0) @binding(2) var<storage, read_write> order: array<u32>;", "_ = order[0];");
+        assert!(error(writable).contains("instance_order（group 0, binding 2）"));
+
+        let texture = shader("@group(1) @binding(0) var atlas: texture_2d<f32>;", "_ = atlas;");
+        assert!(error(texture).contains("atlas_texture（group 1, binding 0）は texture_2d_array<f32>"));
+
+        let sampler = shader("@group(1) @binding(1) var atlas_sampler: sampler_comparison;", "_ = atlas_sampler;");
+        assert!(error(sampler).contains("atlas_sampler（group 1, binding 1）は sampler"));
+
+        let uniform = shader("struct U { a: f32 } @group(2) @binding(0) var<storage, read> u: U;", "_ = u.a;");
+        assert!(error(uniform).contains("uniform（group 2, binding 0）は var<storage, read> の配列"));
+
+        // 3D の Instance3D も登録はできる（2D / 3D は shader_fits で調べる）
+        let instances_3d = shader("@group(0) @binding(1) var<storage, read> instances: array<Instance3D>;", "_ = instances[0];");
+        assert!(ResourceManager::new(ResourceConfig::for_tests()).register_shader(&format!("{STRUCTS}{instances_3d}")).is_ok());
+    }
+
+    #[test]
+    fn text_shaders_follow_the_conventions() {
+        #[cfg(feature = "text")]
+        {
+            use crate::text::{GlyphMethod, Hinting};
+
+            let config = ResourceConfig::for_tests();
+            let mut resources = ResourceManager::new(config.clone());
+
+            #[allow(unused_mut)]
+            let mut methods = vec![GlyphMethod::Vector, GlyphMethod::Bitmap { hinting: Hinting::Light }];
+            #[cfg(feature = "msdf")]
+            methods.extend([GlyphMethod::Sdf, GlyphMethod::Msdf]);
+
+            // 文字は PositionColorUvNormal の DrawManager* に書く（§13 書き込み）
+            for method in methods {
+                for dimension in [Dimension::D2, Dimension::D3] {
+                    let id = resources.register_shader(&crate::wgsl::text_shader(&config.bindings, method, dimension)).unwrap();
+                    assert!(resources.shader_fits(id, dimension, VertexLayout::PositionColorUvNormal).is_ok());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shader_fits_checks_dimension_and_vertex_layout() {
+        let mut resources = ResourceManager::new(ResourceConfig::for_tests());
+        let id = resources.register_shader(&sprite()).unwrap();
+
+        assert!(resources.shader_fits(id, Dimension::D2, VertexLayout::PositionColorUv).is_ok());
+        assert!(resources.shader_fits(id, Dimension::D2, VertexLayout::PositionColorUvNormal).is_ok());
+
+        let error = resources.shader_fits(id, Dimension::D3, VertexLayout::PositionColorUv).unwrap_err().to_string();
+        assert!(error.contains("instances の要素が 48 バイト"), "{error}");
+
+        let error = resources.shader_fits(id, Dimension::D2, VertexLayout::PositionColor).unwrap_err().to_string();
+        assert!(error.contains("@location(2)"), "{error}");
+
+        // instances を使わないシェーダーは 2D でも 3D でも使える
+        let plain = resources.register_shader(VALID).unwrap();
+        assert!(resources.shader_fits(plain, Dimension::D3, VertexLayout::Position).is_ok());
+    }
+
+    #[test]
+    fn shader_uniform_size_is_the_array_element() {
+        let mut resources = ResourceManager::new(ResourceConfig::for_tests());
+        let with_uniform = resources.register_shader(&sprite()).unwrap();
+        let without = resources.register_shader(VALID).unwrap();
+
+        // f32 と vec3<f32>：vec3 の境界（16 バイト）に合わせて 32 バイト
+        assert_eq!(resources.shader_uniform_size(with_uniform), Some(32));
+        assert_eq!(resources.shader_uniform_size(without), None);
+    }
+
+    // ---- update_texture_rgba ----
+
+    #[test]
+    fn update_texture_replaces_contents_of_the_same_size() {
+        let mut resources = ResourceManager::new(ResourceConfig::for_tests());
+        let id = resources.register_texture_rgba(1, 2, &[1; 8]).unwrap();
+
+        // GPU に置く前に替えれば、登録の時に新しい中身を置く
+        resources.update_texture_rgba(id, &[2; 8]).unwrap();
+        assert_eq!(resources.take_changes(), vec![ResourceChange::TextureAdded(id)]);
+        assert_eq!(resources.take_texture_data(id).unwrap().pixels, vec![2; 8]);
+
+        // 置いた後は書き直しを 1 回だけ積む。最後に渡した中身を使う
+        resources.update_texture_rgba(id, &[3; 8]).unwrap();
+        resources.update_texture_rgba(id, &[4; 8]).unwrap();
+        assert_eq!(resources.take_changes(), vec![ResourceChange::TextureUpdated(id)]);
+        assert_eq!(resources.take_texture_data(id).unwrap().pixels, vec![4; 8]);
+        assert_eq!(resources.texture_size(id), (1, 2));
+    }
+
+    #[test]
+    fn update_texture_with_wrong_length_is_err_and_changes_nothing() {
+        let mut resources = ResourceManager::new(ResourceConfig::for_tests());
+        let id = resources.register_texture_rgba(2, 2, &pixels(2, 2)).unwrap();
+        resources.take_changes();
+        resources.take_texture_data(id);
+
+        let error = resources.update_texture_rgba(id, &[0; 12]).unwrap_err();
+        assert!(matches!(error, LonasError::TextureSizeMismatch { width: 2, height: 2, len: 12 }));
+        assert!(resources.take_changes().is_empty());
+        assert!(resources.take_texture_data(id).is_none());
+    }
+
+    #[test]
+    fn unregister_drops_pending_update() {
+        let mut resources = ResourceManager::new(ResourceConfig::for_tests());
+        let id = resources.register_texture_rgba(1, 1, &pixels(1, 1)).unwrap();
+        resources.take_changes();
+
+        resources.update_texture_rgba(id, &pixels(1, 1)).unwrap();
+        resources.unregister_texture(id);
+        assert_eq!(resources.take_changes(), vec![ResourceChange::TextureRemoved(id)]);
+    }
+
+    #[test]
+    #[should_panic(expected = "登録解除済みの TextureId の中身を替えようとしました")]
+    fn update_unregistered_texture_panics() {
+        let mut resources = ResourceManager::new(ResourceConfig::for_tests());
+        let id = resources.register_texture_rgba(1, 1, &pixels(1, 1)).unwrap();
+
+        resources.unregister_texture(id);
+        let _ = resources.update_texture_rgba(id, &pixels(1, 1));
     }
 }

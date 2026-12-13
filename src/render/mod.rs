@@ -133,6 +133,11 @@ impl Renderer {
                         self.atlas.add(device, queue, id.slot(), &data);
                     }
                 }
+                ResourceChange::TextureUpdated(id) => {
+                    if let Some(data) = resources.take_texture_data(id) {
+                        self.atlas.update(device, queue, id.slot(), &data);
+                    }
+                }
                 ResourceChange::TextureRemoved(id) => self.atlas.remove(id.slot()),
             }
         }

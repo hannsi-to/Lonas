@@ -11,6 +11,8 @@ use lonas::lonas::TextConfig;
 // ResourceManager::new に渡す設定。こちらも既定値を持たない（§13 CPU 側の設定）
 pub fn resource_config() -> ResourceConfig {
     ResourceConfig {
+        // LonasConfig::bindings と同じ値（§11 ResourceManager）
+        bindings: config().bindings,
         // text feature を外した場合、この項目はない
         #[cfg(feature = "text")]
         text: TextConfig {

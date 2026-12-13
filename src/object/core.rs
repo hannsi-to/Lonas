@@ -223,6 +223,21 @@ impl<I: InstanceData> ObjectCore<I> {
         self.break_cursor.clear();
     }
 
+    // begin の代わりに呼び、続けて end を呼ぶ（keep）。前に end した時の頂点・インデックス・形の区切りを、そのまま書いたことにする（§2 前のフレームのまま描く）
+    // 書く位置・index() で書いた値・区切りは、次の begin まで前の値が残っているため、それを消さずに使う
+    pub(crate) fn begin_keep(&mut self) {
+        let frame = self.current_frame("keep");
+
+        assert_ne!(self.begun_frame, Some(frame), "このフレームで begin を呼んだ Object の keep が呼ばれました");
+        // begin だけして end しなかったフレームの後は、書きかけの値が写しに混ざっているため、前のまま描けない
+        assert!(
+            self.begun_frame == self.ended_frame,
+            "begin の後に end を呼ばなかった Object の keep が呼ばれました。begin から書き直して end してください",
+        );
+
+        self.begun_frame = Some(frame);
+    }
+
     // 以降の頂点を、新しい形にする（§10 形の区切り）
     pub(crate) fn begin_shape(&mut self) {
         self.break_cursor.push(Break::Shape(self.vertex_cursor));
