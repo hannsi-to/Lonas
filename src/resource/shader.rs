@@ -9,7 +9,7 @@ use naga::{AddressSpace, ArraySize, Binding, Handle, ImageClass, ImageDimension,
 use crate::config::BindingConfig;
 use crate::error::LonasError;
 use crate::vertex::VertexLayout;
-use crate::wgsl::{CAMERA_SIZE, Dimension, GLYPH_RECT_SIZE, INSTANCE_2D_SIZE, INSTANCE_3D_SIZE, TEXTURE_RECT_SIZE};
+use crate::wgsl::{CAMERA_SIZE, CLIP_SIZE, Dimension, GLYPH_RECT_SIZE, INSTANCE_2D_SIZE, INSTANCE_3D_SIZE, TEXTURE_RECT_SIZE};
 
 // シェーダーの中のバインディングの種類
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -49,11 +49,17 @@ pub(crate) struct ShaderReflection {
     fragment_outputs: Vec<u32>,
     // 頂点シェーダーが読む頂点の要素の @location（§11 シェーダーとの約束事：頂点）
     vertex_inputs: Vec<u32>,
+    // フラグメントシェーダーが lonas_clip_coverage を呼ぶか（§10 切り取り）
+    uses_clip: bool,
 }
 
 impl ShaderReflection {
     pub(crate) fn binding(&self, group: u32, binding: u32) -> Option<BindingInfo> {
         self.bindings.get(&(group, binding)).copied()
+    }
+
+    pub(crate) fn uses_clip(&self) -> bool {
+        self.uses_clip
     }
 
     pub(crate) fn writes_fragment_output(&self, location: u32) -> bool {
@@ -154,7 +160,38 @@ fn reflect(module: &naga::Module, info: &ModuleInfo) -> Result<ShaderReflection,
         .map(|io| io.location)
         .collect();
 
-    Ok(ShaderReflection { bindings, used_bindings, fragment_outputs, vertex_inputs })
+    let uses_clip = module
+        .entry_points
+        .iter()
+        .filter(|entry| entry.stage == ShaderStage::Fragment)
+        .any(|entry| calls_function(module, &entry.function, CLIP_FUNCTION, &mut HashSet::new()));
+
+    Ok(ShaderReflection { bindings, used_bindings, fragment_outputs, vertex_inputs, uses_clip })
+}
+
+// lonas::wgsl::clip の、切り取りの濃さを返す関数の名前
+const CLIP_FUNCTION: &str = "lonas_clip_coverage";
+
+// function の中から（呼ぶ関数の中も含めて）name の関数を呼ぶか
+fn calls_function(module: &naga::Module, function: &naga::Function, name: &str, seen: &mut HashSet<Handle<naga::Function>>) -> bool {
+    fn walk(module: &naga::Module, block: &naga::Block, name: &str, seen: &mut HashSet<Handle<naga::Function>>) -> bool {
+        use naga::Statement;
+
+        block.iter().any(|statement| match statement {
+            Statement::Block(inner) => walk(module, inner, name, seen),
+            Statement::If { accept, reject, .. } => walk(module, accept, name, seen) || walk(module, reject, name, seen),
+            Statement::Switch { cases, .. } => cases.iter().any(|case| walk(module, &case.body, name, seen)),
+            Statement::Loop { body, continuing, .. } => walk(module, body, name, seen) || walk(module, continuing, name, seen),
+            Statement::Call { function, .. } => {
+                let called = &module.functions[*function];
+
+                called.name.as_deref() == Some(name) || (seen.insert(*function) && walk(module, &called.body, name, seen))
+            }
+            _ => false,
+        })
+    }
+
+    walk(module, &function.body, name, seen)
 }
 
 // 入口の関数の引数・戻り値のうち、@location を持つもの（struct の中も見る）
@@ -291,7 +328,9 @@ pub(crate) fn check_conventions(shader: &CheckedShader, bindings: &BindingConfig
                 info.kind == BindingKind::Storage { read_only: true } && info.array_element.is_some(),
                 "var<storage, read> の配列".to_owned(),
             ),
-            "atlas_texture" | "glyph_atlas_r8" | "glyph_atlas_rgba" => (info.kind == BindingKind::Texture2dArray, "texture_2d_array<f32>".to_owned()),
+            "clips" => (read_only_array(&[CLIP_SIZE]), format!("要素が {CLIP_SIZE} バイト（LonasClip）の var<storage, read> の配列（lonas::wgsl::clip を使う）")),
+            "instance_clips" => (read_only_array(&[4]), "var<storage, read> の array<u32>（lonas::wgsl::clip を使う）".to_owned()),
+            "atlas_texture" | "glyph_atlas_r8" | "glyph_atlas_rgba" | "masks" => (info.kind == BindingKind::Texture2dArray, "texture_2d_array<f32>".to_owned()),
             "atlas_sampler" | "glyph_sampler" => (info.kind == BindingKind::Sampler, "sampler".to_owned()),
             _ => unreachable!("BindingConfig の場所 {name} の検査がありません"),
         };

@@ -7,7 +7,7 @@ use super::instance_slots::{InstanceData, InstanceSlots, ObjectId};
 use super::stroke;
 use super::paint_type::{self, Break, PaintType, Winding};
 use crate::config::{Blend, CullMode};
-use crate::draw::{CameraId, DrawCommand, DrawManagerCore, DrawSettings, DroppedRegions, HeapRequest, SpaceKind};
+use crate::draw::{CameraId, ClipSettings, DrawCommand, DrawManagerCore, DrawSettings, DroppedRegions, HeapRequest, SpaceKind};
 use crate::gpu::GpuContext;
 use crate::gpu::frame::FrameClock;
 use crate::math::Vector3f;
@@ -70,6 +70,8 @@ pub(crate) struct EndContext {
     pub layer: Option<i32>,
     // bounding_circle / bounding_sphere で指定した境界（中心 xyz と半径）。None なら頂点から求める
     pub bounds: Option<[f32; 4]>,
+    // 2D のみ（§10 切り取り）
+    pub clip: ClipSettings,
 }
 
 pub(crate) struct ObjectCore<I> {
@@ -143,6 +145,12 @@ pub(crate) struct ObjectCore<I> {
 // 確保した領域を DrawManager* に知らせ、次の end_frame で解放させる（§6 解放：Drop の知らせ）
 impl<I> Drop for ObjectCore<I> {
     fn drop(&mut self) {
+        self.notify_dropped();
+    }
+}
+
+impl<I> ObjectCore<I> {
+    fn notify_dropped(&mut self) {
         let (Some(allocations), Some((dropped, spaces))) = (self.allocations, &self.dropped) else { return };
         let handles = [allocations.vertex.handle, allocations.index.handle, allocations.instance.handle];
 
@@ -295,8 +303,7 @@ impl<I: InstanceData> ObjectCore<I> {
         }
     }
 
-    // この Object で一度だけ警告する（write_text が使う）
-    #[cfg(feature = "text")]
+    // この Object で一度だけ警告する（write_text・clip_rounded が使う）
     pub(crate) fn warn_once(&mut self, key: &'static str, message: &str) {
         if self.warned.insert(key) {
             log::warn!("{message}（この Object では以降警告しません）");
@@ -320,6 +327,17 @@ impl<I: InstanceData> ObjectCore<I> {
     }
 
     // ---- end（§2 end 時の更新条件）----
+
+    // 領域を drop と同じく知らせて放し、DrawManager* とのつながりを切る（Object2D::release）
+    // 次の end は初めての end と同じく確保し直し、CPU 側の写しからすべてを転送する
+    pub(crate) fn release(&mut self) {
+        self.notify_dropped();
+        self.allocations = None;
+        self.dropped = None;
+        self.manager = None;
+        // uniform の要素は、DrawManager* がインスタンスの領域と一緒に空きに戻す
+        self.uniform_slot = None;
+    }
 
     pub(crate) fn end(&mut self, manager: &mut DrawManagerCore, context: EndContext) {
         let frame = self.current_frame("end");
@@ -401,6 +419,7 @@ impl<I: InstanceData> ObjectCore<I> {
                 layer: context.layer.unwrap_or(manager.defaults.layer),
             },
             bounds: context.bounds.unwrap_or(self.auto_bounds),
+            clip: context.clip,
         });
     }
 

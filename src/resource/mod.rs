@@ -7,7 +7,8 @@ mod texture;
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use crate::config::BindingConfig;
+use crate::config::{BindingConfig, TextureAtlasConfig};
+use crate::texture::packer::{Placement, ShelfPacker};
 use crate::error::LonasError;
 use crate::vertex::VertexLayout;
 use crate::wgsl::Dimension;
@@ -39,6 +40,8 @@ pub struct FontId(SlotId);
 pub struct ResourceConfig {
     // LonasConfig::bindings と同じ値。register_shader の約束事の検査と shader_uniform_size に使う。違えば end_frame で panic
     pub bindings: BindingConfig,
+    // LonasConfig::texture_atlas と同じ値。登録の時にアトラス上の場所を決め、満ちていれば Err にするために使う。違えば end_frame で panic
+    pub texture_atlas: TextureAtlasConfig,
     #[cfg(feature = "text")]
     pub text: TextConfig,
 }
@@ -78,11 +81,16 @@ struct TextureEntry {
     pending: Option<TextureData>,
     width: u32,
     height: u32,
+    // 登録の時に決めたアトラス上の場所（§11 容量を超えた場合）
+    placement: Placement,
 }
 
 pub struct ResourceManager {
     id: u32,
     bindings: BindingConfig,
+    texture_atlas: TextureAtlasConfig,
+    // アトラスの詰め込み。GPU 側の Atlas はここで決めた場所に置く
+    atlas_packer: ShelfPacker,
     shaders: Slots<ShaderEntry>,
     textures: Slots<TextureEntry>,
     #[cfg(feature = "text")]
@@ -114,10 +122,14 @@ impl ResourceManager {
         config.text.validate();
 
         let id = NEXT_RESOURCE_MANAGER_ID.fetch_add(1, Ordering::Relaxed);
+        // 番号 0（テクスチャ未指定）の場所は GPU 側の Atlas が置く
+        let (atlas_packer, _) = ShelfPacker::for_texture_atlas(&config.texture_atlas);
 
         Self {
             id,
             bindings: config.bindings,
+            texture_atlas: config.texture_atlas,
+            atlas_packer,
             shaders: Slots::new(id, 0),
             // 番号 0 はテクスチャ未指定（ピンク紫の画素）のために予約する
             textures: Slots::new(id, 1),
@@ -158,13 +170,15 @@ impl ResourceManager {
 
     // PNG / JPEG などの符号化済みの画像から登録する（§11 画像の形式）
     #[cfg(feature = "image")]
+    // アトラスの 1 レイヤーに収まらなければ Err(TextureTooLarge)、アトラスが満ちていれば Err(TextureAtlasFull)（§11 容量を超えた場合）
     pub fn register_texture(&mut self, bytes: &[u8]) -> Result<TextureId, LonasError> {
-        Ok(self.insert_texture(TextureData::decode(bytes)?))
+        self.insert_texture(TextureData::decode(bytes)?)
     }
 
     // RGBA 各 8 ビットの生データから登録する。sRGB の値として扱う（§11 色）
+    // 収まらない・満ちている時は register_texture と同じく Err
     pub fn register_texture_rgba(&mut self, width: u32, height: u32, bytes: &[u8]) -> Result<TextureId, LonasError> {
-        Ok(self.insert_texture(TextureData::from_rgba(width, height, bytes.to_vec())))
+        self.insert_texture(TextureData::from_rgba(width, height, bytes.to_vec()))
     }
 
     // 同じ大きさのまま中身だけを替える（RGBA 各 8 ビット、sRGB の値）。アトラス上の場所・TextureId は変わらない
@@ -203,7 +217,9 @@ impl ResourceManager {
 
     pub fn unregister_texture(&mut self, id: TextureId) {
         self.check_owner(id.0, "TextureId");
-        self.textures.remove(id.0).expect("登録解除済みの TextureId を解除しました");
+        let entry = self.textures.remove(id.0).expect("登録解除済みの TextureId を解除しました");
+        // 空いた場所は、この後の登録で使える。GPU 側の古い中身は end_frame で上書きされる
+        self.atlas_packer.deallocate(entry.placement);
         remove_pending(&mut self.changes, ResourceChange::TextureUpdated(id));
 
         if !remove_pending(&mut self.changes, ResourceChange::TextureAdded(id)) {
@@ -229,6 +245,12 @@ impl ResourceManager {
     // uniform() に渡す型の大きさを、描く前に確かめるために使う（end_frame では 4 バイトの倍数に切り上げて比べる、§11 uniform の型の検査）
     pub fn shader_uniform_size(&self, id: ShaderId) -> Option<u32> {
         self.shader_entry(id).reflection.uniform_size(&self.bindings)
+    }
+
+    // フラグメントシェーダーが lonas::wgsl::clip の lonas_clip_coverage を呼ぶか（§10 切り取り）
+    // 呼ばないシェーダーでは、Object2D::clip_rounded・mask が効かない（clip_rect は効く）
+    pub fn shader_uses_clip(&self, id: ShaderId) -> bool {
+        self.shader_entry(id).reflection.uses_clip()
     }
 
     // そのシェーダーを、dimension の DrawManager*（VertexLayout は layout）の Object* に使えるかを調べる
@@ -404,13 +426,41 @@ impl ResourceManager {
         self.textures.get_mut(id.0).expect("登録解除済みの TextureId です").pending.take()
     }
 
-    fn insert_texture(&mut self, data: TextureData) -> TextureId {
+    fn insert_texture(&mut self, data: TextureData) -> Result<TextureId, LonasError> {
         let (width, height) = (data.width, data.height);
-        let id = TextureId(self.textures.insert(TextureEntry { pending: Some(data), width, height }));
+        let placement = self.place_texture(width, height)?;
+        let id = TextureId(self.textures.insert(TextureEntry { pending: Some(data), width, height, placement }));
 
         self.changes.push(ResourceChange::TextureAdded(id));
 
-        id
+        Ok(id)
+    }
+
+    // アトラス上の場所を決める。入らなければ max_layers までレイヤーを足して探す（GPU のレイヤーは end_frame で足す）
+    fn place_texture(&mut self, width: u32, height: u32) -> Result<Placement, LonasError> {
+        if !self.atlas_packer.fits(width, height) {
+            return Err(LonasError::TextureTooLarge { width, height, max: self.texture_atlas.size });
+        }
+
+        loop {
+            if let Some(placement) = self.atlas_packer.allocate(width, height) {
+                return Ok(placement);
+            }
+
+            if self.atlas_packer.layer_count() >= self.texture_atlas.max_layers {
+                return Err(LonasError::TextureAtlasFull { width, height });
+            }
+
+            self.atlas_packer.add_layers(1);
+        }
+    }
+
+    pub(crate) fn texture_placement(&self, id: TextureId) -> Placement {
+        self.texture_entry(id).placement
+    }
+
+    pub(crate) fn texture_atlas_config(&self) -> &TextureAtlasConfig {
+        &self.texture_atlas
     }
 
     fn shader_entry(&self, id: ShaderId) -> &ShaderEntry {
@@ -444,6 +494,7 @@ impl ResourceConfig {
     pub(crate) fn for_tests() -> Self {
         Self {
             bindings: crate::config::tests::sample_config().bindings,
+            texture_atlas: crate::config::tests::sample_config().texture_atlas,
             #[cfg(feature = "text")]
             text: TextConfig {
                 sdf_em_size: 48,

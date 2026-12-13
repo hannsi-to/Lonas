@@ -79,6 +79,21 @@ pub(crate) struct DrawSettings {
     pub layer: i32,
 }
 
+// 切り取り（§10 切り取り）。Object2D の設定を end の時点で写したもの
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub(crate) struct ClipSettings {
+    pub rect: Option<crate::math::Rect>,
+    pub rounded: [crate::math::RoundedRect; 4],
+    pub rounded_count: u8,
+    pub mask: Option<(crate::gpu::MaskTargetId, bool)>,
+}
+
+impl ClipSettings {
+    pub(crate) fn rounded(&self) -> &[crate::math::RoundedRect] {
+        &self.rounded[..self.rounded_count as usize]
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct DrawCommand {
     pub object: ObjectId,
@@ -90,6 +105,8 @@ pub(crate) struct DrawCommand {
     pub settings: DrawSettings,
     // 視界の判定に使う、ローカル空間の境界（中心 xyz と半径。§10 視界の判定に使う大きさ）
     pub bounds: [f32; 4],
+    // 2D のみ
+    pub clip: ClipSettings,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]

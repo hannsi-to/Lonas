@@ -58,6 +58,20 @@ impl ShelfPacker {
         self.layers.len() as u32
     }
 
+    // 余白を含めて 1 レイヤーに収まるか
+    pub(crate) fn fits(&self, width: u32, height: u32) -> bool {
+        align_up(width + self.padding * 2, self.alignment) <= self.size && align_up(height + self.padding * 2, self.alignment) <= self.size
+    }
+
+    // テクスチャアトラス（§11 TextureAtlas）の詰め込み。番号 0（テクスチャ未指定の 1 画素）の場所を先に取る
+    // ResourceManager と GPU 側の Atlas が同じ場所を使うため、どちらもここで作る
+    pub(crate) fn for_texture_atlas(config: &crate::config::TextureAtlasConfig) -> (Self, Placement) {
+        let mut packer = Self::new(config.size, config.padding, config.mip_level_count, config.initial_layers, config.max_layers);
+        let missing = packer.allocate(1, 1).expect("テクスチャアトラスに番号 0 の 1 画素を置けません");
+
+        (packer, missing)
+    }
+
     // 置く場所を探す。どのレイヤーにも入らなければ None（呼び出し側がレイヤーを増やして再試行する）
     // 1 つのテクスチャが余白を含めて 1 レイヤーに収まらない場合は panic（§11 容量を超えた場合）
     pub(crate) fn allocate(&mut self, width: u32, height: u32) -> Option<Placement> {

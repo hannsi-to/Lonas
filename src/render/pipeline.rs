@@ -7,7 +7,7 @@ use crate::draw::Dimension;
 use crate::resource::ShaderId;
 use crate::resource::shader::{BindingKind, ShaderReflection};
 use crate::vertex::VertexLayout;
-use crate::wgsl::{CAMERA_SIZE, GLYPH_RECT_SIZE, INSTANCE_2D_SIZE, INSTANCE_3D_SIZE, TEXTURE_RECT_SIZE};
+use crate::wgsl::{CAMERA_SIZE, CLIP_SIZE, GLYPH_RECT_SIZE, INSTANCE_2D_SIZE, INSTANCE_3D_SIZE, TEXTURE_RECT_SIZE};
 
 pub(crate) const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
@@ -34,6 +34,8 @@ pub(crate) struct PipelineKey {
     pub sample_count: u32,
     // TAA の動きのベクトルを書く描画先のフォーマット（§11 アンチエイリアス）
     pub motion: Option<wgpu::TextureFormat>,
+    // マスクに描く（§10 切り取り）。blend によらず、アルファだけを濃い方を取って書く
+    pub mask: bool,
 }
 
 struct CachedPipeline {
@@ -131,14 +133,15 @@ fn check_reflection(reflection: &ShaderReflection, bindings: &BindingConfig, dim
     check_array("instance_order", bindings.instance_order, 4);
     check_array("texture_rects", bindings.texture_rects, TEXTURE_RECT_SIZE);
     check_array("glyph_rects", bindings.glyph_rects, GLYPH_RECT_SIZE);
+    check_array("clips", bindings.clips, CLIP_SIZE);
+    check_array("instance_clips", bindings.instance_clips, 4);
 }
 
 fn create_pipeline(device: &wgpu::Device, layout: &wgpu::PipelineLayout, shader: &ShaderEntry, key: PipelineKey) -> wgpu::RenderPipeline {
     let module = &shader.module;
-    let mut targets = vec![Some(wgpu::ColorTargetState {
-        format: key.color_format,
-        blend: blend_state(key.blend),
-        write_mask: wgpu::ColorWrites::ALL,
+    let mut targets = vec![Some(match key.mask {
+        true => wgpu::ColorTargetState { format: key.color_format, blend: Some(MASK_BLEND), write_mask: wgpu::ColorWrites::ALPHA },
+        false => wgpu::ColorTargetState { format: key.color_format, blend: blend_state(key.blend), write_mask: wgpu::ColorWrites::ALL },
     })];
 
     // TAA：動きのベクトルは @location(1)。書かないシェーダーの部分は 0（動いていない）のまま残す
@@ -200,6 +203,12 @@ fn create_pipeline(device: &wgpu::Device, layout: &wgpu::PipelineLayout, shader:
         cache: None,
     })
 }
+
+// マスク：重なった所は濃い方（§10 切り取り）
+const MASK_BLEND: wgpu::BlendState = wgpu::BlendState {
+    color: wgpu::BlendComponent::REPLACE,
+    alpha: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Max },
+};
 
 fn blend_state(blend: Blend) -> Option<wgpu::BlendState> {
     match blend {
@@ -278,6 +287,9 @@ pub(crate) fn bind_group_layouts(device: &wgpu::Device, bindings: &BindingConfig
         (bindings.glyph_atlas_rgba, glyph_texture),
         (bindings.glyph_sampler, wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering)),
         (bindings.glyph_rects, storage),
+        (bindings.clips, storage),
+        (bindings.instance_clips, storage),
+        (bindings.masks, glyph_texture),
     ];
 
     (0..=bindings.max_group())

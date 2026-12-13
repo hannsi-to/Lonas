@@ -7,7 +7,7 @@ use harfrust::{Buffer, BufferFlags, Direction, ShapeOptions, ShaperFont};
 use unicode_linebreak::{BreakOpportunity, linebreaks};
 
 use crate::color::Color;
-use crate::math::Vector2f;
+use crate::math::{Rect, Vector2f};
 use crate::resource::{FontId, ResourceManager};
 use crate::text::font::{Face, FontFamily, FontMetrics};
 use crate::text::format::{Formatted, LineDecoration, ResetTarget, Shadow, TextFormat, Token};
@@ -129,9 +129,62 @@ pub struct TextLayout {
     size: Vector2f,
     bold_weight: f32,
     outline_width: f32,
+    // 行ごとのカーソルを置ける場所（caret_rect・hit_test）
+    carets: Vec<RowCarets>,
+}
+
+// 1 行のカーソルを置ける場所。stops はクラスターの始まりと行の終わりの (バイト位置, x)。左から右の順
+#[derive(Clone, Debug, PartialEq)]
+struct RowCarets {
+    start: usize,
+    end: usize,
+    stops: Vec<(usize, f32)>,
 }
 
 impl TextLayout {
+    // byte_index の字の前に置くカーソルの四角（§13 カーソルと押した所）。座標は glyphs と同じ（1 行目の上端の左端が原点、y が下向き）
+    // 幅は 0、高さは行の上端から下端（TextRow::top〜bottom）。byte_index は書式を除いた文字列（Formatted::plain_text）のバイト位置
+    // クラスターの途中（合字・絵文字の途中など）はそのクラスターの前に、文字列の長さを超える値は文字列の終わりに置く
+    // 折り返した所は次の行の頭に置く
+    pub fn caret_rect(&self, byte_index: usize) -> Rect {
+        let (row, x) = self.caret_position(byte_index);
+        let row = &self.rows[row];
+
+        Rect::new(x, row.top, 0.0, row.bottom - row.top)
+    }
+
+    // point に一番近い字の間のバイト位置（§13 カーソルと押した所）。座標は glyphs と同じ
+    // y で行を選び（行の上端から次の行の上端まで。1 行目より上は 1 行目、最後の行より下は最後の行）、その行の字の間で x が一番近い所を返す
+    pub fn hit_test(&self, point: Vector2f) -> usize {
+        let row = self.rows.iter().skip(1).position(|row| point.y < row.top).unwrap_or(self.rows.len() - 1);
+        let stops = &self.carets[row].stops;
+
+        stops
+            .iter()
+            .min_by(|a, b| (a.1 - point.x).abs().total_cmp(&(b.1 - point.x).abs()))
+            .map_or(self.carets[row].start, |&(byte, _)| byte)
+    }
+
+    // byte_index を置く行と x
+    fn caret_position(&self, byte_index: usize) -> (usize, f32) {
+        let carets = &self.carets;
+        // 行の中（折り返した所は次の行）、行の終わり（段落の終わり・空の行）、改行の文字の中（前の行の終わり）の順に探す
+        let row = carets
+            .iter()
+            .position(|row| row.start <= byte_index && byte_index < row.end)
+            .or_else(|| carets.iter().position(|row| row.end == byte_index))
+            .or_else(|| carets.iter().rposition(|row| row.end < byte_index))
+            .unwrap_or(0);
+        let x = carets[row]
+            .stops
+            .iter()
+            .take_while(|&&(byte, _)| byte <= byte_index)
+            .last()
+            .map_or(self.rows[row].x, |&(_, x)| x);
+
+        (row, x)
+    }
+
     // (幅, 高さ)。幅は一番長い行の幅、高さは最後の行の下端まで（§13 位置と揃え）
     pub fn size(&self) -> Vector2f {
         self.size
@@ -415,6 +468,9 @@ const LINE_KINDS: [LineKind; 3] = [LineKind::Underline, LineKind::Strikethrough,
 
 // 並べる前の行
 struct PendingRow {
+    // 行のバイト範囲。空の行は段落の始まりの位置で、長さ 0
+    start: usize,
+    end: usize,
     clusters: Vec<Cluster>,
     // 行末の空白を除いたクラスターの数
     visible: usize,
@@ -657,7 +713,11 @@ impl Layouter<'_> {
             let visible = line.iter().rposition(|cluster| !cluster.whitespace).map_or(0, |index| index + 1);
             let state = line.last().map_or(paragraph_state, |cluster| *self.flat.state_at(cluster.range.start));
 
+            let start = line.first().map_or(paragraph.start, |cluster| cluster.range.start);
+
             rows.push(PendingRow {
+                start,
+                end: line.last().map_or(start, |cluster| cluster.range.end),
                 width: line[..visible].iter().map(Cluster::width).sum(),
                 size: line
                     .iter()
@@ -682,6 +742,7 @@ impl Layouter<'_> {
             size: Vector2f::ZERO,
             bold_weight: self.style.bold_weight,
             outline_width: self.style.outline_width,
+            carets: Vec::new(),
         };
         let mut top = 0.0;
 
@@ -708,9 +769,11 @@ impl Layouter<'_> {
 
             let mut pen = x;
             let mut open: [Option<(LineRun, f32)>; 3] = [None; 3];
+            let mut stops = Vec::with_capacity(row.clusters.len() + 1);
 
             for (cluster_index, cluster) in row.clusters.iter().enumerate() {
                 let state = self.flat.state_at(cluster.range.start);
+                stops.push((cluster.range.start, pen));
 
                 // 線は行末の空白の下には引かない
                 if cluster_index < row.visible {
@@ -764,6 +827,8 @@ impl Layouter<'_> {
                 }
             }
 
+            stops.push((row.end, pen));
+            layout.carets.push(RowCarets { start: row.start, end: row.end, stops });
             top += height + row.space_y;
         }
 

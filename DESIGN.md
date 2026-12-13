@@ -1484,6 +1484,92 @@ impl DrawManager2D { // DrawManager3D も同じ（Camera3D を受け取る）
   - 逆に `VertexLayout` の要素が足りない場合は、§1 の頂点の入力と同じく 0.0 で埋める
 - `Object*` の CPU 側は従来どおり `Vertex`（全要素）で持つ
 
+### 切り取り
+
+（Aevon の 04d の D-2）`Object2D` ごとに、描く範囲を四角・角の丸い四角・マスクで切り取れる。座標はカメラの座標（物の位置と同じ座標）。
+
+```rust
+impl Object2D {
+    pub fn clip_rect(&mut self, rect: Option<Rect>) -> &mut Self;
+    pub fn clip_rounded(&mut self, rects: &[RoundedRect]) -> &mut Self; // 最大 MAX_CLIP_ROUNDED (= 4) 個。全部の重なり
+    pub fn mask(&mut self, mask: Option<(MaskTargetId, bool)>) -> &mut Self; // bool は反転
+    pub fn release(&mut self) -> &mut Self;
+    pub fn get_clip_rect(&self) -> Option<Rect>;
+    pub fn get_clip_rounded(&self) -> &[RoundedRect];
+    pub fn get_mask(&self) -> Option<(MaskTargetId, bool)>;
+}
+```
+
+- どれも `begin` と `end` の間で変え、次の `end` から効く。消すときは `None` / 空の配列
+
+#### clip_rect：四角
+
+**決定：`clip_rect` は GPU の scissor で切る。同じ四角の物だけを 1 つのバッチにまとめる。**
+
+- バッチの検査に四角を加える。四角が違えば別のバッチ（別の draw）になる
+- scissor はカメラの座標の四角を画面の画素に直したもの。カメラが回っているときは、回した四角を囲む四角になる（その分は切りすぎない）
+- 範囲が画面から外れて空になったバッチは描かない
+- カリングが有効なら、GPU のカリングで、外接円が四角の外にある物も捨てる
+
+#### clip_rounded：角の丸い四角
+
+**決定：`clip_rounded` は物ごとの切り取りの表に入れ、シェーダーの中で切る。**シェーダーは `lonas_clip_coverage` を呼んで、出す色に掛ける（下記）。
+
+- 角の丸い四角の距離（SDF）を画素の単位にし、端を 1 画素でなめらかにする（`clamp(0.5 - d, 0, 1)`）
+- 5 個以上渡すと、先の 4 個だけを使い、`Object2D` ごとに 1 回だけ `log` で警告する
+- `lonas_clip_coverage` を呼ばないシェーダーで描くと、切られない（`ResourceManager::shader_uses_clip` で確かめられる）
+
+#### マスク
+
+**決定：マスクは `MaskTargetId` で表す。`GpuContext::create_mask_target(surface)` で作り、`remove_mask_target` で消す。**
+
+```rust
+impl GpuContext {
+    pub fn create_mask_target(&mut self, surface: SurfaceId) -> MaskTargetId;
+    pub fn remove_mask_target(&mut self, mask: MaskTargetId);
+    pub fn is_mask_target_valid(&self, mask: MaskTargetId) -> bool;
+}
+
+pub struct MaskDraw<'a> {
+    pub target: MaskTargetId,
+    pub views: &'a [DrawView<'a>],
+}
+
+pub struct SurfaceDraw<'a> {
+    // ...
+    pub masks: &'a [MaskDraw<'a>], // このフレームで描くマスク。使わなければ &[]
+}
+```
+
+- マスクは、サーフェスと同じ大きさの 1 枚の画像（そのサーフェスのテクスチャ配列の 1 レイヤー）。**決定：フォーマットは `Rgba8Unorm`、アルファだけを使う。**1 画素 4 バイト
+- `SurfaceDraw::masks` の `views` を、普通の描画より先にマスクへ描く。毎フレーム 0 で消してから描く。重なった所はアルファの大きい方（Max）
+- MSAA のサーフェスでは、マスクも同じ数のサンプルで描いて解決する
+- マスクへ描く物の `mask()` は使わない（マスクの中でマスクは使えない）
+- 物の `mask(Some((id, invert)))` は、そのマスクのアルファを `lonas_clip_coverage` で掛ける。`invert` が `true` なら `1 - アルファ`
+- サーフェスを取り除くと、そのサーフェスのマスクも消える
+- 誤用（panic、`end_frame` の始めに確かめる）：別の `GpuContext` の・消した `MaskTargetId` を `MaskDraw` に渡す、別のサーフェスのマスクを `MaskDraw` に渡す、同じマスクを 2 回渡す、1 つのサーフェスの中（`views` とマスクの `views`）で同じ `DrawManager*` を 2 回使う
+- 消したマスクや別のサーフェスのマスクを物の `mask()` に渡していたときは、マスクなしで描き、物ごとに 1 回だけ `log` で警告する
+
+#### シェーダーから使う
+
+**決定：`lonas::wgsl::clip(&bindings)` が、切り取りの struct・宣言・関数の WGSL を作る。**自分の WGSL の先頭につなげる。
+
+```wgsl
+fn lonas_clip_index(instance_index: u32) -> u32            // 頂点シェーダーで読み、@interpolate(flat) で渡す
+fn lonas_clip_coverage(position: vec4<f32>, clip: u32) -> f32 // position は @builtin(position)。0〜1
+```
+
+- 番号 0 は「切り取りなし」で、`lonas_clip_coverage` は 1 を返す
+- `ResourceManager::shader_uses_clip(id) -> bool`：フラグメントの入口から（関数を通して）`lonas_clip_coverage` を呼んでいれば `true`
+- `lonas::wgsl::text_shader` は `clip` を使い、字の濃さに掛ける
+
+#### 別の DrawManager へ移す
+
+**決定：`Object2D::release()` で、その物を今の `DrawManager*` から外す。**次の `begin` で別の `DrawManager*` を渡せる。
+
+- `release` はそのフレームで描かず、GPU の領域を GC に回す（drop と同じ）。物の値（頂点・切り取りなど）はそのまま持つ
+- 外さずに別の `DrawManager*` を `begin` に渡すのは、前と同じく panic
+
 ---
 
 ## 11. 型・リソース・環境の詳細
@@ -1609,6 +1695,7 @@ Matrix4f::from_trs(translation: Vector3f, rotation: Quaternion, scale: Vector3f)
 
 - 演算子（`+` / `-` / `*` など）や他の関数は実装時に必要なものを足す
 - 角度はすべてラジアン
+- 四角は `Rect { x, y, width, height }`（左上と大きさ）。`Rect::new` / `right` / `bottom` / `intersect`。角の丸い四角は `RoundedRect { rect, radii: [左上, 右上, 右下, 左下] }`（`RoundedRect::new` / `uniform`）。§10 切り取りと §13 カーソルで使う
 
 ### ResourceManager（シェーダー・テクスチャ）
 
@@ -1791,11 +1878,13 @@ let color = textureSample(atlas, atlas_sampler, uv, t.layer);
 
 #### 容量を超えた場合
 
-**決定：レイヤーが足りなくなったら `max_layers` まで増やし、それを超えたら panic。**
+**決定：レイヤーが足りなくなったら `max_layers` まで増やし、それを超えたら `register_texture*` が `Err(TextureAtlasFull)` を返す。**（Aevon の 04d の D-5。前は panic）
 
 - 最初は `initial_layers` 枚で作る。足りなくなったら、より多いレイヤーのテクスチャ配列を作り直し、既存の内容を GPU 上でコピーして差し替える（§6 の Dynamic の拡張と同じ考え方）。増やす量は `LonasConfig::dynamic_growth_factor` と同じく倍率で決める
-- `max_layers` を超える場合は **panic**（Static 領域の容量超過と同じ扱い、§6）
-- 1 つのテクスチャが余白を含めて 1 レイヤーに収まらない場合も **panic**
+- **決定：置き場所は登録のとき（`ResourceManager` の中）に決める。**`end_frame` まで待たずに、満杯をその場の `Err` で知らせるため。そのため `ResourceConfig::texture_atlas` に `LonasConfig::texture_atlas` と同じ値を渡す。2 つが違えば `end_frame` で panic
+- `max_layers` を超える場合は `Err(LonasError::TextureAtlasFull { width, height })`。そのテクスチャは登録されない。解除したテクスチャの場所は次の登録で使い直す
+- 1 つのテクスチャが余白を含めて 1 レイヤーに収まらない場合は `Err(LonasError::TextureTooLarge { width, height, max })`
+- GPU のレイヤーは、置き場所が新しいレイヤーに入ったときに `end_frame` で増やす
 
 #### TextureAtlasConfig
 
@@ -1805,7 +1894,7 @@ pub struct TextureAtlasConfig {
     pub size: u32,
     /// 最初に作るレイヤー数
     pub initial_layers: u32,
-    /// レイヤー数の上限。超えたら panic
+    /// レイヤー数の上限。超えたら register_texture* が Err(TextureAtlasFull)
     pub max_layers: u32,
     /// 各テクスチャの周りの余白（画素）。mip_level_count に合わせて切り上げる
     pub padding: u32,
@@ -1900,8 +1989,13 @@ pub struct BindingConfig {
     pub uniform: BindingSlot,            // var<storage, read> の配列（§11 uniform）
     pub previous_camera: BindingSlot,    // TAA（§11 アンチエイリアス）。前のフレームの Camera
     pub previous_instances: BindingSlot, // TAA
+    pub clips: BindingSlot,              // 切り取りの表（§10 切り取り）
+    pub instance_clips: BindingSlot,     // インスタンスごとの切り取りの番号（instance_order と同じ並び）
+    pub masks: BindingSlot,              // マスクのテクスチャ配列（texture_2d_array<f32>）
 }
 ```
+
+- 切り取りの 3 つは、`lonas::wgsl::clip(&bindings)` が宣言する。使わないシェーダーでも番号は合わせて指定する
 
 - 更新の頻度ごとにグループを分ける（例：カメラはフレームごと、uniform は `DrawManager*` × シェーダーごと）といった最適化をユーザーが選べる
 - 値の検査（`GpuContext::new`）：
@@ -2761,6 +2855,21 @@ pub struct PlacedLine {
   - 線の太さをフォントの値にしないのは、`LineDecoration::line_width` で指定できる値を無視しないため（§13 書式の表の「位置と太さはフォントの値」から変更）
 - **決定：線は、同じ行で `LineDecoration`・色・`Ghost`・`FontSize` が同じ字が続く間を 1 本にする。**色などが変わる位置で切る（線の色は字の色と同じ）。行の端で切る。範囲は字の送り幅（`SpaceX` を含む）の左端から右端まで
 - `TextLayout` は `FontId` を持つだけで、フォントのデータを借りない（`ResourceManager` を `&mut` で借りたまま持てる）
+
+#### カーソルと押した所
+
+（Aevon の 04d の 9・10）横書きだけ。
+
+```rust
+impl TextLayout {
+    pub fn caret_rect(&self, byte_index: usize) -> Rect; // 幅 0、高さは行の上から下
+    pub fn hit_test(&self, point: Vector2f) -> usize;    // 一番近いカーソルの位置（バイト）
+}
+```
+
+- カーソルを置ける所は、クラスターの境目と行の端。クラスターの中のバイトは、そのクラスターの先頭に寄せる。文字列の長さより後ろは末尾
+- 折り返しの境目のバイトは、次の行の先頭に置く
+- `hit_test` は、点の y から行を選び（次の行の上端より上なら前の行）、その行で x が一番近い所を返す。範囲の外は一番近い行・端
 
 ### 書き込み：write_text の細部
 

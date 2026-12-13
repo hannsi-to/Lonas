@@ -26,8 +26,9 @@ struct ObjectData {
     bounds: vec4<f32>,    // ローカル空間の境界（中心 xyz と半径）
     flags: u32,
     sort_base: u32,       // 半透明：パイプラインの中での、この Object の最初のインスタンスの位置
-    _pad0: u32,
-    _pad1: u32,
+    clip: u32,            // 切り取りの表の番号。インスタンスごとの番号（instance_clips）に書く
+    _pad: u32,
+    clip_rect: vec4<f32>, // 2D の切り取りの四角（小さい方の角と大きい方の角）。FLAG_CLIP_RECT の時だけ
 }
 
 struct CameraCull {
@@ -55,6 +56,7 @@ struct Params {
 const FLAG_CULL: u32 = 1u;
 const FLAG_BUCKET_SORT: u32 = 2u;
 const FLAG_TRANSPARENT: u32 = 4u;
+const FLAG_CLIP_RECT: u32 = 8u;
 const NO_KEY: u32 = 0xffffffffu;
 const BUCKETS: u32 = 16u;
 
@@ -66,6 +68,13 @@ const BUCKETS: u32 = 16u;
 @group(0) @binding(5) var<storage, read_write> keys: array<u32>;
 @group(0) @binding(6) var<storage, read_write> values: array<u32>;
 @group(0) @binding(7) var<uniform> params: Params;
+@group(0) @binding(8) var<storage, read_write> instance_clips: array<u32>;
+
+// インスタンス番号のリストの position に書く。切り取りの番号も同じ位置に書く
+fn emit(position: u32, instance: u32, clip: u32) {
+    order[position] = instance;
+    instance_clips[position] = clip;
+}
 
 fn load(base: u32, word: u32) -> f32 {
     return bitcast<f32>(instances[base + word]);
@@ -134,7 +143,17 @@ fn is_visible(object: ObjectData, slot: u32) -> bool {
         return true;
     }
 
-    return sphere_in_frustum(cameras[object.camera].view_projection, world_bounds(object, slot));
+    let bounds = world_bounds(object, slot);
+
+    // 2D の切り取りの四角の外に丸ごと出ている（§10 切り取り）
+    if ((object.flags & FLAG_CLIP_RECT) != 0u && params.is_3d == 0u) {
+        let rect = object.clip_rect;
+        if (bounds.x + bounds.w < rect.x || bounds.x - bounds.w > rect.z || bounds.y + bounds.w < rect.y || bounds.y - bounds.w > rect.w) {
+            return false;
+        }
+    }
+
+    return sphere_in_frustum(cameras[object.camera].view_projection, bounds);
 }
 
 // カメラからの奥行き（ビュー空間の距離。透視投影では clip の w）
@@ -206,7 +225,7 @@ fn cull_compact(@builtin(workgroup_id) workgroup: vec3<u32>, @builtin(local_invo
             let slot = chunk * 256u + lid;
             if (slot < count && is_visible(object, slot)) {
                 let position = atomicAdd(&bucket_offsets[bucket_of(object, slot, depth_range)], 1u);
-                order[object.order_base + position] = object.instance_base + slot;
+                emit(object.order_base + position, object.instance_base + slot, object.clip);
             }
         }
     } else {
@@ -232,7 +251,7 @@ fn cull_compact(@builtin(workgroup_id) workgroup: vec3<u32>, @builtin(local_invo
             }
 
             if (flag == 1u) {
-                order[object.order_base + running + scan[lid] - 1u] = object.instance_base + slot;
+                emit(object.order_base + running + scan[lid] - 1u, object.instance_base + slot, object.clip);
             }
             workgroupBarrier();
 
@@ -349,5 +368,5 @@ fn transparent_emit(@builtin(global_invocation_id) id: vec3<u32>) {
     }
 
     args[params.args_base + p] = DrawArgs(object.index_count, count, object.first_index, object.base_vertex, params.order_base + p);
-    order[params.order_base + p] = object.instance_base + located.y;
+    emit(params.order_base + p, object.instance_base + located.y, object.clip);
 }

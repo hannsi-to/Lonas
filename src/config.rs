@@ -101,10 +101,17 @@ pub struct BindingConfig {
     pub glyph_atlas_rgba: BindingSlot,
     pub glyph_sampler: BindingSlot,
     pub glyph_rects: BindingSlot,
+    // 切り取り（§10 切り取り）。lonas::wgsl::clip が宣言する
+    // 物ごとの切り取りの表（var<storage, read> の array<LonasClip>）
+    pub clips: BindingSlot,
+    // インスタンスごとの切り取りの番号（var<storage, read> の array<u32>。instance_order と同じ並び）
+    pub instance_clips: BindingSlot,
+    // マスク（texture_2d_array<f32>。サーフェスと同じ大きさで、アルファが濃さ）
+    pub masks: BindingSlot,
 }
 
 impl BindingConfig {
-    pub(crate) fn slots(&self) -> [(&'static str, BindingSlot); 13] {
+    pub(crate) fn slots(&self) -> [(&'static str, BindingSlot); 16] {
         [
             ("camera", self.camera),
             ("instances", self.instances),
@@ -119,6 +126,9 @@ impl BindingConfig {
             ("glyph_atlas_rgba", self.glyph_atlas_rgba),
             ("glyph_sampler", self.glyph_sampler),
             ("glyph_rects", self.glyph_rects),
+            ("clips", self.clips),
+            ("instance_clips", self.instance_clips),
+            ("masks", self.masks),
         ]
     }
 
@@ -214,12 +224,13 @@ pub enum MotionVectorFormat {
     Rg32Float,
 }
 
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct TextureAtlasConfig {
     /// 1 レイヤーの幅・高さ（画素、正方形）
     pub size: u32,
     /// 最初に作るレイヤー数
     pub initial_layers: u32,
-    /// レイヤー数の上限。超えたら panic
+    /// レイヤー数の上限。満ちたら register_texture / register_texture_rgba が Err(TextureAtlasFull)
     pub max_layers: u32,
     /// 各テクスチャの周りの余白（画素）。mip_level_count に合わせて切り上げる
     pub padding: u32,
@@ -347,6 +358,9 @@ pub(crate) mod tests {
                 glyph_atlas_rgba: BindingSlot { group: 1, binding: 4 },
                 glyph_sampler: BindingSlot { group: 1, binding: 5 },
                 glyph_rects: BindingSlot { group: 1, binding: 6 },
+                clips: BindingSlot { group: 0, binding: 3 },
+                instance_clips: BindingSlot { group: 0, binding: 4 },
+                masks: BindingSlot { group: 1, binding: 7 },
             },
             coordinate_system: CoordinateSystemConfig {
                 origin_2d: Origin2D::TopLeft,
