@@ -229,6 +229,44 @@ fn evicted_glyph_is_placed_again_without_rewriting_vertices() {
 }
 
 #[test]
+fn glyphs_that_do_not_fit_in_one_frame_are_skipped_and_drawn_later() {
+    let mut config = sample_config();
+    // 40px の字（余白を含めて 19×23 画素ほど）が 1 つしか入らないアトラス。レイヤーは増やせない
+    config.glyph_atlas.size = 32;
+    config.glyph_atlas.initial_layers = 1;
+    config.glyph_atlas.max_layers = 1;
+    let Some(mut scene) = scene(config) else { return };
+    let style = style(scene.font, 40.0);
+    let both = scene.resources.layout_text(&style, &Formatted::plain("ae"));
+    let second = scene.resources.layout_text(&style, &Formatted::plain("e"));
+    let slot = |scene: &Scene, glyph: &PlacedGlyph| scene.resources.bitmap_glyph(&BitmapKey::new(glyph.font, glyph.glyph_id, 40, Hinting::None, 0.0, 0.0)).slot;
+    // 字の送りの範囲（横）に白い画素があるか
+    let lit = |pixels: &[[u8; 4]], from: f32, to: f32| {
+        (0..SIZE).any(|y| ((from.max(0.0) as u32)..(to.min(SIZE as f32) as u32)).any(|x| pixels[(y * SIZE + x) as usize][0] > 0))
+    };
+    let mut object = text_object(&scene);
+    let position = Vector3f::new(2.0, 2.0, 0.0);
+
+    // 2 つの字を同じフレームに使う。止まらず、先に置いた「a」だけが描かれる
+    let pixels = draw(&mut scene, &mut [(&mut object, &both)], position);
+    let (a, e) = (slot(&scene, &both.glyphs()[0]), slot(&scene, &both.glyphs()[1]));
+    let (glyph_a, glyph_e) = (both.glyphs()[0], both.glyphs()[1]);
+    let a_range = (position.x + glyph_a.position.x, position.x + glyph_a.position.x + glyph_a.advance);
+    let e_range = (position.x + glyph_e.position.x, position.x + glyph_e.position.x + glyph_e.advance);
+    assert!(scene.gpu.renderer().glyph_atlas().placement(a).is_some());
+    assert!(scene.gpu.renderer().glyph_atlas().placement(e).is_none());
+    assert!(lit(&pixels, a_range.0, a_range.1), "入った「a」が描かれていません");
+    assert!(!lit(&pixels, e_range.0 + 1.0, e_range.1), "入らなかった「e」の場所に何か描かれています");
+
+    // 次のフレームで「a」を使わなければ、追い出して「e」が入り、描かれる
+    let mut object = text_object(&scene);
+    let pixels = draw(&mut scene, &mut [(&mut object, &second)], Vector3f::new(e_range.0, position.y, 0.0));
+    assert!(scene.gpu.renderer().glyph_atlas().placement(e).is_some());
+    assert!(scene.gpu.renderer().glyph_atlas().placement(a).is_none());
+    assert!(lit(&pixels, e_range.0, e_range.1), "空きができた後の「e」が描かれていません");
+}
+
+#[test]
 fn prepare_glyphs_rasterizes_without_the_frame_limit() {
     let mut config = ResourceConfig::for_tests();
     config.text.max_new_glyphs_per_frame = Some(1);
