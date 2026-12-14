@@ -34,7 +34,7 @@ pub(crate) struct PipelineKey {
     pub sample_count: u32,
     // TAA の動きのベクトルを書く描画先のフォーマット（§11 アンチエイリアス）
     pub motion: Option<wgpu::TextureFormat>,
-    // マスクに描く（§10 切り取り）。blend によらず、アルファだけを濃い方を取って書く
+    // マスクに描く（§10 切り取り）。blend によらず、アルファを赤へ移して濃い方を取って書く
     pub mask: bool,
 }
 
@@ -45,6 +45,8 @@ struct CachedPipeline {
 
 pub(crate) struct ShaderEntry {
     pub module: wgpu::ShaderModule,
+    // マスクへ描く時のモジュール。フラグメントの色を (a, a, a, a) に替えたもの（resource::shader::mask_module）
+    pub mask_module: naga::Module,
     pub reflection: ShaderReflection,
 }
 
@@ -138,9 +140,16 @@ fn check_reflection(reflection: &ShaderReflection, bindings: &BindingConfig, dim
 }
 
 fn create_pipeline(device: &wgpu::Device, layout: &wgpu::PipelineLayout, shader: &ShaderEntry, key: PipelineKey) -> wgpu::RenderPipeline {
-    let module = &shader.module;
+    // マスクは、アルファを赤へ移したモジュールで描く（§10 切り取り）
+    let mask_module = key.mask.then(|| {
+        device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Lonas user shader (mask)"),
+            source: wgpu::ShaderSource::Naga(std::borrow::Cow::Owned(shader.mask_module.clone())),
+        })
+    });
+    let module = mask_module.as_ref().unwrap_or(&shader.module);
     let mut targets = vec![Some(match key.mask {
-        true => wgpu::ColorTargetState { format: key.color_format, blend: Some(MASK_BLEND), write_mask: wgpu::ColorWrites::ALPHA },
+        true => wgpu::ColorTargetState { format: key.color_format, blend: Some(MASK_BLEND), write_mask: wgpu::ColorWrites::RED },
         false => wgpu::ColorTargetState { format: key.color_format, blend: blend_state(key.blend), write_mask: wgpu::ColorWrites::ALL },
     })];
 
@@ -204,10 +213,10 @@ fn create_pipeline(device: &wgpu::Device, layout: &wgpu::PipelineLayout, shader:
     })
 }
 
-// マスク：重なった所は濃い方（§10 切り取り）
+// マスク：赤（シェーダーのアルファを移した濃さ）の、重なった所は濃い方（§10 切り取り）。R8Unorm のためアルファは持たない
 const MASK_BLEND: wgpu::BlendState = wgpu::BlendState {
-    color: wgpu::BlendComponent::REPLACE,
-    alpha: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Max },
+    color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Max },
+    alpha: wgpu::BlendComponent::REPLACE,
 };
 
 fn blend_state(blend: Blend) -> Option<wgpu::BlendState> {

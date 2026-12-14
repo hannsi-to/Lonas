@@ -128,7 +128,7 @@ fn lonas_clip_coverage(position: vec4<f32>, clip_index: u32) -> f32 {{
     if ((*clip).mask_layer != 0xffffffffu) {{
         let size = vec2<i32>(textureDimensions(lonas_masks));
         let texel = clamp(vec2<i32>(floor(position.xy)), vec2(0), size - vec2(1));
-        let density = textureLoad(lonas_masks, texel, i32((*clip).mask_layer), 0).a;
+        let density = textureLoad(lonas_masks, texel, i32((*clip).mask_layer), 0).r;
         coverage *= select(density, 1.0 - density, (*clip).mask_invert != 0u);
     }}
 
