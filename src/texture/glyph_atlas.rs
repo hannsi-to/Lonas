@@ -1,6 +1,7 @@
 // グリフのアトラス（§13 グリフのアトラス）。テクスチャの TextureAtlas とは別に、R8Unorm と Rgba8Unorm の 2 つを持つ
 // 配置は棚方式（packer）、満杯の時はそのフレームに使わなかったグリフを古い順に追い出す（§13 満杯の時）
 // ミップマップは作らない。番号 0 は塗りつぶしの領域（覆い率 1）
+// 追い出してもそのフレームに使うグリフが入らない時は、そのグリフをそのフレームは描かない（空の領域を指す、§13 満杯の時）
 // text feature を外すとグリフを置く処理（apply）がなく、番号 0 だけを持つ
 #![cfg_attr(not(feature = "text"), allow(dead_code))]
 
@@ -34,6 +35,10 @@ pub(crate) struct GpuGlyphRect {
 }
 
 const _: () = assert!(size_of::<GpuGlyphRect>() == crate::wgsl::GLYPH_RECT_SIZE as usize);
+
+// 空の領域（覆い率 0・距離は外側の最大）の配置のキー。グリフの番号には使われない（番号は表の添字のため u32::MAX まで届かない）
+// アトラスに置いていないグリフの表の要素はここを指し、何も描かない（§13 満杯の時）
+const BLANK: u32 = u32::MAX;
 
 // 配置と追い出しの計算（GPU なしでテストできる部分）
 pub(crate) struct GlyphPacking {
@@ -185,6 +190,10 @@ pub(crate) struct GlyphAtlas {
     rects: Vec<GpuGlyphRect>,
     rects_buffer: wgpu::Buffer,
     growth_factor: f32,
+    // 空の領域の 1 画素の中心を指す表の要素
+    blank_rect: GpuGlyphRect,
+    // 溢れた警告を出したか（ログが埋まらないよう 1 回だけ）
+    warned_overflow: bool,
 }
 
 impl GlyphAtlas {
@@ -204,6 +213,8 @@ impl GlyphAtlas {
             rects: Vec::new(),
             rects_buffer: create_rects(device, 64),
             growth_factor: config.dynamic_growth_factor,
+            blank_rect: GpuGlyphRect::default(),
+            warned_overflow: false,
         };
 
         // 番号 0 は塗りつぶしの領域。余白も 1 で埋め、どこを読んでも 1（距離は内側の最大）になる（§13 頂点からの参照）
@@ -214,6 +225,20 @@ impl GlyphAtlas {
         atlas.r8.write(queue, &placement, &[255], 255);
         atlas.rgba.write(queue, &rgba_placement, &[255; 4], 255);
         atlas.set_rect(device, queue, 0, &placement, None);
+
+        // 空の領域。余白も 0 で埋め、1 画素の中心を幅 0 で読むので、どのフィルターでも 0 になる
+        // 距離の幅と 1 em の大きさは 0 のため、Sdf / Msdf でも覆い率 0（lonas_glyph_distance_coverage）
+        let blank = atlas.r8.packing.try_place(BLANK, 1, 1).expect("空のアトラスに 1 画素を置けません");
+        let rgba_blank = atlas.rgba.packing.try_place(BLANK, 1, 1).expect("空のアトラスに 1 画素を置けません");
+        assert_eq!(blank, rgba_blank, "2 つのアトラスで空の領域の位置が食い違いました");
+        atlas.r8.write(queue, &blank, &[0], 0);
+        atlas.rgba.write(queue, &rgba_blank, &[0; 4], 0);
+        let size = atlas.r8.size as f32;
+        atlas.blank_rect = GpuGlyphRect {
+            rect: [(blank.inner_x as f32 + 0.5) / size, (blank.inner_y as f32 + 0.5) / size, 0.0, 0.0],
+            layer: blank.layer,
+            ..GpuGlyphRect::default()
+        };
 
         atlas
     }
@@ -255,43 +280,61 @@ impl GlyphAtlas {
                 continue;
             }
 
-            let placement = match texture.packing.try_place(slot, width, height) {
-                Some(placement) => placement,
+            // 追い出した番号。表の要素を空の領域に向けるのは、texture を使い終えた後
+            let (placement, evicted) = match texture.packing.try_place(slot, width, height) {
+                Some(placement) => (Some(placement), Vec::new()),
                 None if texture.packing.can_grow() => {
                     texture.add_layers(device, queue, growth_factor);
-                    texture.packing.try_place(slot, width, height).expect("レイヤーを増やした後もグリフを置けません")
+                    (Some(texture.packing.try_place(slot, width, height).expect("レイヤーを増やした後もグリフを置けません")), Vec::new())
                 }
                 None => {
                     // そのフレームに使わなかったグリフを、最後に使ったフレームが古い順に追い出す（§13 満杯の時）
                     let mut candidates: Vec<(u64, u32)> = texture
                         .packing
                         .placed()
-                        .filter(|&(placed, _)| placed != 0)
+                        .filter(|&(placed, _)| placed != 0 && placed != BLANK)
                         .filter_map(|(placed, _)| cache.glyph(placed).map(|glyph| (glyph.last_used, placed)))
                         .filter(|&(last_used, _)| last_used < frame)
                         .collect();
                     candidates.sort_unstable();
                     let candidates: Vec<u32> = candidates.into_iter().map(|(_, placed)| placed).collect();
 
-                    let (placement, evicted) = texture.packing.place_evicting(slot, width, height, &candidates).unwrap_or_else(|| {
-                        panic!(
-                            "そのフレームに使うグリフだけでグリフのアトラスが溢れました。LonasConfig::glyph_atlas の size か max_layers を増やしてください"
-                        )
-                    });
-
-                    for evicted in evicted {
-                        cache.set_resident(evicted, false);
+                    match texture.packing.place_evicting(slot, width, height, &candidates) {
+                        Some((placement, evicted)) => (Some(placement), evicted),
+                        // 置けない時も、place_evicting は候補を追い出し切っている
+                        None => (None, candidates),
                     }
-
-                    placement
                 }
             };
 
-            let glyph = cache.glyph(slot).expect("置いている途中のグリフです");
-            // 余白は 0（覆い率 0・距離は外側の最大）
-            texture.write(queue, &placement, &glyph.raster.pixels, 0);
-            self.set_rect(device, queue, slot, &placement, distance);
-            cache.set_resident(slot, true);
+            if let Some(placement) = placement {
+                let glyph = cache.glyph(slot).expect("置いている途中のグリフです");
+                // 余白は 0（覆い率 0・距離は外側の最大）
+                texture.write(queue, &placement, &glyph.raster.pixels, 0);
+            }
+
+            for evicted in evicted {
+                cache.set_resident(evicted, false);
+                self.set_blank(device, queue, evicted);
+            }
+
+            match placement {
+                Some(placement) => {
+                    self.set_rect(device, queue, slot, &placement, distance);
+                    cache.set_resident(slot, true);
+                }
+                None => {
+                    // 置けないグリフは、このフレームは描かない。アトラスにないものとして、次に使った時にまた置こうとする（§13 満杯の時）
+                    if !self.warned_overflow {
+                        self.warned_overflow = true;
+                        log::warn!(
+                            "そのフレームに使うグリフだけでグリフのアトラスが溢れたため、入らない字を描きませんでした。LonasConfig::glyph_atlas の size か max_layers を増やしてください（この警告は 1 回だけ出します）"
+                        );
+                    }
+                    cache.set_resident(slot, false);
+                    self.set_blank(device, queue, slot);
+                }
+            }
         }
     }
 
@@ -306,6 +349,17 @@ impl GlyphAtlas {
             em_size: distance.map_or(0.0, |distance| distance.em_size as f32),
             _reserved: 0,
         };
+        self.write_rect(device, queue, slot, rect);
+    }
+
+    // アトラスに置いていないグリフの要素を空の領域に向ける。古い位置（ほかのグリフが入っている）を読ませない
+    #[cfg(feature = "text")]
+    fn set_blank(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, slot: u32) {
+        let rect = self.blank_rect;
+        self.write_rect(device, queue, slot, rect);
+    }
+
+    fn write_rect(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, slot: u32, rect: GpuGlyphRect) {
         let index = slot as usize;
 
         if index >= self.rects.len() {
