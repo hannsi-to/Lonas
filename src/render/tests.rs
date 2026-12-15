@@ -1372,6 +1372,53 @@ fn mask_multiplies_density_and_inverts() {
     assert_color(pixel(&pixels, 32, 32), [255, 255, 255], "消したマスク（外）");
 }
 
+// マスクの濃さは描く物のアルファ。色（赤）は使わない（マスクの画像は R8Unorm で、Lonas がアルファを赤へ移す）
+#[test]
+fn mask_uses_alpha_not_color() {
+    let Some(mut scene) = clip_scene() else { return };
+    let mut manager = manager_2d(&mut scene);
+    let mut mask_manager = manager_2d(&mut scene);
+    let mask = scene.gpu.create_mask_target(scene.surface);
+    // 左は黒で不透明、右は黒で半分の濃さ
+    let mut solid = square_object_2d(&scene, Color::new(0.0, 0.0, 0.0, 1.0), Vector2f::ZERO);
+    let mut half = square_object_2d(&scene, Color::new(0.0, 0.0, 0.0, 0.5), Vector2f::new(32.0, 0.0));
+    let mut object = clipped_object(&scene, Color::WHITE);
+    object.mask(Some((mask, false)));
+
+    scene.gpu.begin_frame();
+    for shape in [&mut solid, &mut half] {
+        shape.begin();
+        square_2d(shape, 32.0);
+        shape.end(&mut mask_manager);
+    }
+    object.begin();
+    square_2d(&mut object, 64.0);
+    object.end(&mut manager);
+    scene
+        .gpu
+        .end_frame(
+            &mut scene.resources,
+            &[SurfaceDraw {
+                surface: scene.surface,
+                clear_color: Some(Color::BLACK),
+                views: &[DrawView::new(&manager)],
+                masks: &[MaskDraw { target: mask, views: &[DrawView::new(&mask_manager)] }],
+            }],
+            &mut [&mut manager, &mut mask_manager],
+        )
+        .unwrap();
+    let pixels = scene.gpu.read_pixels(scene.surface);
+
+    assert_color(pixel(&pixels, 16, 16), [255, 255, 255], "黒で不透明の形の中");
+    let [r, ..] = pixel(&pixels, 48, 16);
+    assert!((60..=220).contains(&r), "半分の濃さの形の中が中間の明るさでありません: {r}");
+    assert_color(pixel(&pixels, 16, 48), [0, 0, 0], "形の外");
+
+    // マスクの画像は 1 画素 1 バイト
+    let textures = scene.gpu.surface_masks(scene.surface).textures().unwrap();
+    assert_eq!(textures.texture().format(), wgpu::TextureFormat::R8Unorm);
+}
+
 #[test]
 fn masks_follow_surface_size_and_msaa() {
     let mut config = test_config();

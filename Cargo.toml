@@ -16,7 +16,8 @@ raw-window-handle = "0.6"
 skrifa = { version = "0.49", optional = true }
 unicode-linebreak = { version = "0.1.5", optional = true }
 zeno = { version = "0.3.3", optional = true }
-wgpu = "30"
+# naga-ir：マスクへ描く時、naga で書き替えたモジュールを渡す（§10 切り取り）
+wgpu = { version = "30", features = ["naga-ir"] }
 
 [features]
 default = ["image", "text"]

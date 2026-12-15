@@ -241,6 +241,102 @@ fn is_f32_value(module: &naga::Module, ty: Handle<Type>) -> bool {
     }
 }
 
+// マスク（§10 切り取り）へ描く時のモジュール。フラグメントシェーダーの @location(0) の vec4<f32> を (a, a, a, a) に替える
+// マスクの画像は R8Unorm で赤しか持たず、Max のブレンドは係数を変えられないため、アルファ（濃さ）をシェーダーの中で赤へ移す
+// @location(0) が vec4<f32> でない時は替えない（赤をそのまま使う）
+pub(crate) fn mask_module(module: &naga::Module) -> naga::Module {
+    let mut module = module.clone();
+    let vec4_f32 = |module: &naga::Module, ty: Handle<Type>| {
+        matches!(
+            module.types[ty].inner,
+            TypeInner::Vector { size: naga::VectorSize::Quad, scalar } if scalar.kind == ScalarKind::Float && scalar.width == 4
+        )
+    };
+
+    for index in 0..module.entry_points.len() {
+        if module.entry_points[index].stage != ShaderStage::Fragment {
+            continue;
+        }
+
+        let Some(result) = module.entry_points[index].function.result.clone() else { continue };
+        // 返す値の形：vec4<f32> そのもの（None）か、struct の何番目の項目か（Some）
+        let target = match (&result.binding, &module.types[result.ty].inner) {
+            (Some(Binding::Location { location: 0, .. }), _) if vec4_f32(&module, result.ty) => None,
+            (None, TypeInner::Struct { members, .. }) => {
+                let Some(member) = members.iter().position(|member| {
+                    matches!(member.binding, Some(Binding::Location { location: 0, .. })) && vec4_f32(&module, member.ty)
+                }) else {
+                    continue;
+                };
+                Some((member as u32, members.len() as u32))
+            }
+            _ => continue,
+        };
+
+        let function = &mut module.entry_points[index].function;
+        let body = std::mem::take(&mut function.body);
+        function.body = splat_alpha_returns(function, body, result.ty, target);
+    }
+
+    module
+}
+
+fn splat_alpha_returns(function: &mut naga::Function, block: naga::Block, ty: Handle<Type>, target: Option<(u32, u32)>) -> naga::Block {
+    use naga::{Expression, Statement};
+
+    let mut out = naga::Block::with_capacity(block.len());
+
+    for (statement, span) in block.span_into_iter() {
+        let statement = match statement {
+            Statement::Return { value: Some(value) } => {
+                let mut append = |expression| function.expressions.append(expression, span);
+                let (first, splat) = match target {
+                    None => {
+                        let alpha = append(Expression::AccessIndex { base: value, index: 3 });
+                        (alpha, append(Expression::Splat { size: naga::VectorSize::Quad, value: alpha }))
+                    }
+                    Some((member, count)) => {
+                        let color = append(Expression::AccessIndex { base: value, index: member });
+                        let alpha = append(Expression::AccessIndex { base: color, index: 3 });
+                        let splat = append(Expression::Splat { size: naga::VectorSize::Quad, value: alpha });
+                        let components = (0..count)
+                            .map(|index| match index == member {
+                                true => splat,
+                                false => append(Expression::AccessIndex { base: value, index }),
+                            })
+                            .collect();
+                        (color, append(Expression::Compose { ty, components }))
+                    }
+                };
+                out.push(Statement::Emit(naga::Range::new_from_bounds(first, splat)), span);
+                Statement::Return { value: Some(splat) }
+            }
+            Statement::Block(block) => Statement::Block(splat_alpha_returns(function, block, ty, target)),
+            Statement::If { condition, accept, reject } => Statement::If {
+                condition,
+                accept: splat_alpha_returns(function, accept, ty, target),
+                reject: splat_alpha_returns(function, reject, ty, target),
+            },
+            Statement::Switch { selector, cases } => Statement::Switch {
+                selector,
+                cases: cases
+                    .into_iter()
+                    .map(|case| naga::SwitchCase { body: splat_alpha_returns(function, case.body, ty, target), ..case })
+                    .collect(),
+            },
+            Statement::Loop { body, continuing, break_if } => Statement::Loop {
+                body: splat_alpha_returns(function, body, ty, target),
+                continuing: splat_alpha_returns(function, continuing, ty, target),
+                break_if,
+            },
+            statement => statement,
+        };
+        out.push(statement, span);
+    }
+
+    out
+}
+
 // Lonas の約束事（§11 シェーダーとの約束事）に合うかを、2D / 3D・VertexLayout に依らない範囲で調べる（register_shader）
 // 合わないシェーダーは、描く時（end_frame）にパイプラインを作れず止まるため、登録の時点で Err にする
 pub(crate) fn check_conventions(shader: &CheckedShader, bindings: &BindingConfig) -> Result<(), String> {
@@ -429,6 +525,32 @@ mod tests {
 
         assert!(single.writes_fragment_output(0) && !single.writes_fragment_output(1));
         assert!(multiple.writes_fragment_output(1));
+    }
+
+    // マスク用のモジュールは、フラグメントの @location(0) を (a, a, a, a) にし、naga の検査を通る
+    #[test]
+    fn mask_module_splats_alpha() {
+        let sources = [
+            "@fragment fn fs(@location(0) c: vec4<f32>) -> @location(0) vec4<f32> {
+                if (c.x > 0.5) { return vec4(0.2, 0.3, 0.4, 0.5); }
+                return c;
+            }",
+            "struct Out { @location(0) color: vec4<f32>, @location(1) motion: vec2<f32> }
+            @fragment fn fs() -> Out { return Out(vec4(0.2, 0.3, 0.4, 0.5), vec2(0.0)); }",
+        ];
+
+        let splats = |module: &naga::Module| {
+            let function = &module.entry_points[0].function;
+            function.expressions.iter().filter(|(_, e)| matches!(e, naga::Expression::Splat { .. })).count()
+        };
+
+        // 返す所の数だけ (a, a, a, a) が増える
+        for (source, returns) in sources.into_iter().zip([2, 1]) {
+            let original = check_wgsl(source).unwrap().module;
+            let module = mask_module(&original);
+            Validator::new(ValidationFlags::all(), Capabilities::default()).validate(&module).unwrap();
+            assert_eq!(splats(&module), splats(&original) + returns, "{source}");
+        }
     }
 
     #[test]

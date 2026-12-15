@@ -135,8 +135,9 @@ impl Renderer {
                         source: wgpu::ShaderSource::Wgsl(resources.shader_source(id).into()),
                     });
                     let reflection = resources.shader_reflection(id).clone();
+                    let mask_module = crate::resource::shader::mask_module(resources.shader_module(id));
 
-                    self.shaders.insert(id, ShaderEntry { module, reflection });
+                    self.shaders.insert(id, ShaderEntry { module, mask_module, reflection });
                 }
                 ResourceChange::ShaderRemoved(id) => {
                     self.shaders.remove(&id);

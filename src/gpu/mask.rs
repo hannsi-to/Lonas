@@ -1,10 +1,10 @@
-// マスク（§10 切り取り）。サーフェスと同じ大きさの画像に、普通の物より先に描き、その濃さ（アルファ）で切り取る
+// マスク（§10 切り取り）。サーフェスと同じ大きさの画像に、普通の物より先に描き、その濃さで切り取る（描く物のアルファを赤に入れる）
 
 use crate::draw::DrawView;
 use crate::slots::SlotId;
 
-// 描画先の形式。アルファだけを使う（1 画素 4 バイト）
-pub(crate) const MASK_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+// 描画先の形式。赤だけを持ち、描く物のアルファ（濃さ）を入れる（1 画素 1 バイト）
+pub(crate) const MASK_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
 
 // GpuContext::create_mask_target が返す。発行元の GpuContext・番号・世代を持つ（SurfaceId と同じ、§11 ID）
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
