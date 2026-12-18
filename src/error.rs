@@ -22,6 +22,8 @@ pub enum LonasError {
     UnsupportedAlphaMode(AlphaMode),
     // アトラスの大きさ・レイヤー数・バインドグループの数などがアダプターの上限を超えている
     LimitExceeded { limit: &'static str, requested: u64, max: u64 },
+    // 外の GPU の絵を、このバックエンド・この絵の形では使えない（§11 外の GPU の絵）。使う側は CPU の道（register_texture_bgra など）に戻る
+    UnsupportedExternalImage { reason: String },
 
     // ---- 登録時の入力（§11 ResourceManager）----
     // naga の検査結果。message はエラーの位置を含む
@@ -30,6 +32,8 @@ pub enum LonasError {
     IncompatibleShader { message: String },
     // update_texture_rgba のバイト列の長さが、登録した大きさ（幅 × 高さ × 4）と違う
     TextureSizeMismatch { width: u32, height: u32, len: usize },
+    // update_external_texture の絵の大きさが、登録した大きさと違う
+    ExternalTextureSizeMismatch { width: u32, height: u32, frame_width: u32, frame_height: u32 },
     // 画像が余白を含めてアトラスの 1 レイヤー（size × size）に収まらない（§11 容量を超えた場合）
     TextureTooLarge { width: u32, height: u32, max: u32 },
     // アトラスが max_layers まで満ちていて、画像を置く場所がない（§11 容量を超えた場合）
@@ -58,12 +62,17 @@ impl fmt::Display for LonasError {
             LonasError::LimitExceeded { limit, requested, max } => {
                 write!(f, "{limit} がアダプターの上限を超えています（{requested} > {max}）")
             }
+            LonasError::UnsupportedExternalImage { reason } => write!(f, "外の GPU の絵を使えません: {reason}"),
             LonasError::InvalidShader { message } => write!(f, "WGSL のシェーダーが正しくありません:\n{message}"),
             LonasError::IncompatibleShader { message } => write!(f, "このシェーダーはこの使い方に合いません: {message}"),
             LonasError::TextureSizeMismatch { width, height, len } => write!(
                 f,
                 "テクスチャの中身の長さが大きさと合いません（{width}×{height} の RGBA は {} バイト、渡したのは {len} バイト）",
                 *width as u64 * *height as u64 * 4,
+            ),
+            LonasError::ExternalTextureSizeMismatch { width, height, frame_width, frame_height } => write!(
+                f,
+                "外の GPU の絵の大きさ（{frame_width}×{frame_height}）が、登録したテクスチャの大きさ（{width}×{height}）と違います",
             ),
             LonasError::TextureTooLarge { width, height, max } => {
                 write!(f, "テクスチャ（{width}×{height}）が、余白を含めてアトラスの 1 レイヤー（{max}×{max}）に収まりません")

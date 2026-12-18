@@ -1,6 +1,7 @@
 // GpuContext：device / queue / サーフェス・ヒープ・フレーム境界（§6・§8・§9）
 // パイプライン・Compute のパスは段階 6 以降で足す
 
+mod external;
 mod features;
 pub(crate) mod frame;
 pub(crate) mod heap;
@@ -23,6 +24,7 @@ use crate::slots::Slots;
 use crate::{color::Color, memory::ManagerId};
 use frame::FrameClock;
 use heap::Heap;
+pub use external::{ExternalFrame, ExternalImage};
 pub use mask::{MaskDraw, MaskTargetId};
 use mask::MaskEntry;
 pub use surface::SurfaceId;
@@ -695,6 +697,13 @@ impl GpuContext {
 
     pub(crate) fn frame_clock(&self) -> FrameClock {
         self.frame.clone()
+    }
+
+    // OS が GPU の上に持つ絵（ExternalImage）を、CPU を通さずにテクスチャとして包む（§11 外の GPU の絵）
+    // 返した ExternalFrame を ResourceManager::register_external_texture / update_external_texture に渡す
+    // バックエンドと絵の組み合わせが使えない・絵の形が違う時は Err(UnsupportedExternalImage)。使う側は CPU の道に戻る
+    pub fn import_external_image(&self, image: ExternalImage) -> Result<ExternalFrame, LonasError> {
+        external::import(&self.device, image)
     }
 
     pub(crate) fn device(&self) -> &wgpu::Device {

@@ -63,6 +63,7 @@ gpu.end_frame(&mut resources, &[
   - `COMPUTE_SHADERS`
   - `INDIRECT_EXECUTION`（間接描画）
   - `INDIRECT_FIRST_INSTANCE`
+- OS が GPU に持つ動画の絵をそのまま使う口（`GpuContext::import_external_image`、DESIGN.md §11 外の GPU の絵）は、macOS の Metal（IOSurface）と Windows の DirectX 12（D3D11 の共有 NT ハンドル）だけで使えます。それ以外では `Err` を返すので、`register_texture_bgra` などの CPU の道に戻してください
 
 ### feature
 
@@ -82,6 +83,7 @@ cargo run --example test1
 | `triangle` | 3D の回る三角形の手前に、2D の三角形を 100 個（インスタンス）並べて動かす |
 | `antialiasing` | 回る細い三角形を、アンチエイリアスの方式を切り替えて描く（1：なし、2：MSAA 4x、3：FXAA、4：TAA） |
 | `test1` | DESIGN.md の API をひととおり使うサンプル（T：TAA への切り替えとカメラのカット、V：垂直同期の切り替え） |
+| `external_texture` | macOS：3840×2160 の BGRA の IOSurface を毎フレーム差し替えて描き、外の絵・BGRA・RGBA の道の CPU の時間を比べる（`--release` で） |
 
 ## テスト
 

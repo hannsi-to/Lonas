@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use crate::config::{BindingConfig, TextureAtlasConfig};
 use crate::texture::packer::{Placement, ShelfPacker};
 use crate::error::LonasError;
+use crate::gpu::ExternalFrame;
 use crate::vertex::VertexLayout;
 use crate::wgsl::Dimension;
 use shader::{CheckedShader, ShaderReflection, check_conventions, check_fits, check_wgsl};
@@ -20,7 +21,7 @@ use crate::text::bitmap::{BitmapCache, BitmapGlyph, BitmapKey, DistanceSettings}
 use crate::text::vector::{GlyphShape, ShapeKey, VectorCache, tessellate_glyph};
 #[cfg(feature = "text")]
 use crate::text::{FontData, TextConfig};
-pub(crate) use texture::TextureData;
+pub(crate) use texture::{TextureContents, TextureData};
 
 // ResourceManager ごとの識別子。別の ResourceManager の ID を見分ける（§11 ID）
 static NEXT_RESOURCE_MANAGER_ID: AtomicU32 = AtomicU32::new(0);
@@ -65,7 +66,7 @@ pub(crate) enum ResourceChange {
     ShaderAdded(ShaderId),
     ShaderRemoved(ShaderId),
     TextureAdded(TextureId),
-    // 同じ大きさで中身を替えた（update_texture_rgba）。アトラス上の同じ場所に書き直す
+    // 同じ大きさで中身を替えた（update_texture_*）。アトラス上の同じ場所に書き直す
     TextureUpdated(TextureId),
     TextureRemoved(TextureId),
 }
@@ -181,18 +182,70 @@ impl ResourceManager {
         self.insert_texture(TextureData::from_rgba(width, height, bytes.to_vec()))
     }
 
+    // B, G, R, A の並びの生データから登録する（OS の動画の絵など）。並びは GPU で直すため、CPU で並べ替えなくてよい（§11 画像の形式）
+    // 長さの扱い・Err は register_texture_rgba と同じ
+    pub fn register_texture_bgra(&mut self, width: u32, height: u32, bytes: &[u8]) -> Result<TextureId, LonasError> {
+        self.insert_texture(TextureData::from_bgra(width, height, bytes.to_vec()))
+    }
+
+    // 外の GPU の絵（GpuContext::import_external_image で作った ExternalFrame）から登録する。CPU を通さずに GPU 上で写す（§11 外の GPU の絵）
+    // 収まらない・満ちている時は register_texture と同じく Err
+    pub fn register_external_texture(&mut self, frame: ExternalFrame) -> Result<TextureId, LonasError> {
+        self.insert_texture(TextureData::from_external(frame))
+    }
+
     // 同じ大きさのまま中身だけを替える（RGBA 各 8 ビット、sRGB の値）。アトラス上の場所・TextureId は変わらない
     // バイト列の長さが登録した大きさ（幅 × 高さ × 4）と合わなければ Err で、何も変えない。反映は次の end_frame（§11 画像の形式）
     pub fn update_texture_rgba(&mut self, id: TextureId, bytes: &[u8]) -> Result<(), LonasError> {
-        self.check_owner(id.0, "TextureId");
-        let entry = self.textures.get_mut(id.0).expect("登録解除済みの TextureId の中身を替えようとしました");
-        let expected = entry.width as u64 * entry.height as u64 * 4;
+        let (width, height) = self.replaced_size(id);
+        Self::check_bytes(width, height, bytes)?;
+        self.replace_texture(id, TextureData::from_rgba(width, height, bytes.to_vec()));
 
-        if bytes.len() as u64 != expected {
-            return Err(LonasError::TextureSizeMismatch { width: entry.width, height: entry.height, len: bytes.len() });
+        Ok(())
+    }
+
+    // update_texture_rgba の BGRA 版。どの register_* で登録した TextureId でもよい
+    pub fn update_texture_bgra(&mut self, id: TextureId, bytes: &[u8]) -> Result<(), LonasError> {
+        let (width, height) = self.replaced_size(id);
+        Self::check_bytes(width, height, bytes)?;
+        self.replace_texture(id, TextureData::from_bgra(width, height, bytes.to_vec()));
+
+        Ok(())
+    }
+
+    // 外の GPU の絵で中身を替える。絵の大きさが登録した大きさと違えば Err(ExternalTextureSizeMismatch) で、何も変えない
+    // どの register_* で登録した TextureId でもよい。前に渡した絵は、ここで手放す（§11 外の GPU の絵）
+    pub fn update_external_texture(&mut self, id: TextureId, frame: ExternalFrame) -> Result<(), LonasError> {
+        let (width, height) = self.replaced_size(id);
+        let (frame_width, frame_height) = frame.size();
+
+        if (frame_width, frame_height) != (width, height) {
+            return Err(LonasError::ExternalTextureSizeMismatch { width, height, frame_width, frame_height });
         }
 
-        entry.pending = Some(TextureData::from_rgba(entry.width, entry.height, bytes.to_vec()));
+        self.replace_texture(id, TextureData::from_external(frame));
+
+        Ok(())
+    }
+
+    fn check_bytes(width: u32, height: u32, bytes: &[u8]) -> Result<(), LonasError> {
+        if bytes.len() as u64 != width as u64 * height as u64 * 4 {
+            return Err(LonasError::TextureSizeMismatch { width, height, len: bytes.len() });
+        }
+
+        Ok(())
+    }
+
+    // 中身を替える TextureId の大きさ。解除済みの ID・別の ResourceManager の ID は panic（誤用）
+    fn replaced_size(&self, id: TextureId) -> (u32, u32) {
+        self.check_owner(id.0, "TextureId");
+        let entry = self.textures.get(id.0).expect("登録解除済みの TextureId の中身を替えようとしました");
+
+        (entry.width, entry.height)
+    }
+
+    fn replace_texture(&mut self, id: TextureId, data: TextureData) {
+        self.textures.get_mut(id.0).expect("登録解除済みの TextureId です").pending = Some(data);
 
         // まだ GPU に置いていなければ、登録の時に新しい中身を置く。同じフレームに何度替えても書き直しは 1 回
         let pending = [ResourceChange::TextureAdded(id), ResourceChange::TextureUpdated(id)];
@@ -200,8 +253,6 @@ impl ResourceManager {
         if !self.changes.iter().any(|change| pending.contains(change)) {
             self.changes.push(ResourceChange::TextureUpdated(id));
         }
-
-        Ok(())
     }
 
     // 呼んだ時点で ID を無効にする。無効な ID を使う Object* は end_frame で panic（§11 登録解除）
@@ -658,7 +709,7 @@ mod tests {
         let mut resources = ResourceManager::new(ResourceConfig::for_tests());
         let id = resources.register_texture(&png).unwrap();
 
-        assert_eq!(resources.take_texture_data(id).unwrap().pixels, vec![255, 0, 0, 255]);
+        assert_eq!(resources.take_texture_data(id).unwrap().pixels(), vec![255, 0, 0, 255]);
         assert!(resources.register_texture(&[1, 2, 3]).is_err());
     }
 
@@ -822,13 +873,13 @@ mod tests {
         // GPU に置く前に替えれば、登録の時に新しい中身を置く
         resources.update_texture_rgba(id, &[2; 8]).unwrap();
         assert_eq!(resources.take_changes(), vec![ResourceChange::TextureAdded(id)]);
-        assert_eq!(resources.take_texture_data(id).unwrap().pixels, vec![2; 8]);
+        assert_eq!(resources.take_texture_data(id).unwrap().pixels(), vec![2; 8]);
 
         // 置いた後は書き直しを 1 回だけ積む。最後に渡した中身を使う
         resources.update_texture_rgba(id, &[3; 8]).unwrap();
         resources.update_texture_rgba(id, &[4; 8]).unwrap();
         assert_eq!(resources.take_changes(), vec![ResourceChange::TextureUpdated(id)]);
-        assert_eq!(resources.take_texture_data(id).unwrap().pixels, vec![4; 8]);
+        assert_eq!(resources.take_texture_data(id).unwrap().pixels(), vec![4; 8]);
         assert_eq!(resources.texture_size(id), (1, 2));
     }
 
@@ -854,6 +905,43 @@ mod tests {
         resources.update_texture_rgba(id, &pixels(1, 1)).unwrap();
         resources.unregister_texture(id);
         assert_eq!(resources.take_changes(), vec![ResourceChange::TextureRemoved(id)]);
+    }
+
+    // ---- BGRA（§11 画像の形式）----
+
+    #[test]
+    fn bgra_is_kept_as_bgra_and_can_replace_rgba() {
+        let mut resources = ResourceManager::new(ResourceConfig::for_tests());
+        let id = resources.register_texture_bgra(1, 2, &[1; 8]).unwrap();
+        assert_eq!(resources.texture_size(id), (1, 2));
+        assert!(matches!(resources.take_texture_data(id).unwrap().contents, TextureContents::Bgra(_)));
+        resources.take_changes();
+
+        // どの register_* で登録した ID も、どの update_texture_* でも替えられる
+        resources.update_texture_bgra(id, &[2; 8]).unwrap();
+        resources.update_texture_rgba(id, &[3; 8]).unwrap();
+        assert_eq!(resources.take_changes(), vec![ResourceChange::TextureUpdated(id)]);
+        let data = resources.take_texture_data(id).unwrap();
+        assert!(matches!(data.contents, TextureContents::Rgba(_)));
+        assert_eq!(data.pixels(), vec![3; 8]);
+
+        let error = resources.update_texture_bgra(id, &[0; 4]).unwrap_err();
+        assert!(matches!(error, LonasError::TextureSizeMismatch { width: 1, height: 2, len: 4 }));
+    }
+
+    #[test]
+    #[should_panic(expected = "BGRA には 16 バイト必要")]
+    fn bgra_length_mismatch_panics() {
+        ResourceManager::new(ResourceConfig::for_tests()).register_texture_bgra(2, 2, &[0; 15]).unwrap();
+    }
+
+    #[test]
+    #[should_panic(expected = "登録解除済みの TextureId の中身を替えようとしました")]
+    fn update_unregistered_bgra_texture_panics() {
+        let mut resources = ResourceManager::new(ResourceConfig::for_tests());
+        let id = resources.register_texture_bgra(1, 1, &pixels(1, 1)).unwrap();
+        resources.unregister_texture(id);
+        let _ = resources.update_texture_bgra(id, &pixels(1, 1));
     }
 
     #[test]

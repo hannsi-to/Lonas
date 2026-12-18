@@ -9,4 +9,5 @@ fn public_types_are_send() {
     assert_send::<crate::draw::DrawManager3D>();
     assert_send::<crate::resource::ResourceManager>();
     assert_send::<crate::gpu::GpuContext>();
+    assert_send::<crate::gpu::ExternalFrame>();
 }
