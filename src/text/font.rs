@@ -3,7 +3,8 @@
 use std::sync::Arc;
 
 use harfrust::Font;
-use skrifa::raw::types::F48Dot16;
+use skrifa::FontRef;
+use skrifa::raw::types::{F48Dot16, Tag};
 
 use crate::resource::FontId;
 
@@ -29,6 +30,8 @@ pub(crate) struct FontData {
     pub metrics: FontMetrics,
     // OBFUSCATION_POOL のうち、このフォントにある字のグリフ
     pub obfuscation_glyphs: Vec<u32>,
+    // 縦の送り（vmtx）を持つか。持たなければ縦書きの送りは 1 em（§13 縦書き）
+    pub has_vmtx: bool,
 }
 
 impl FontData {
@@ -47,7 +50,9 @@ impl FontData {
         let obfuscation_glyphs =
             OBFUSCATION_POOL.chars().filter_map(|character| charmap.map_unicode(character)).map(|glyph| glyph.to_u32()).collect();
 
-        Some(Self { bytes, font, units_per_em: units_per_em as f32, metrics, obfuscation_glyphs })
+        let has_vmtx = FontRef::from_index(bytes.as_slice(), 0).is_ok_and(|font| font.table_data(Tag::new(b"vmtx")).is_some());
+
+        Some(Self { bytes, font, units_per_em: units_per_em as f32, metrics, obfuscation_glyphs, has_vmtx })
     }
 
     // cmap にある字か。Default_Ignorable の文字は見ない（§13 フォントの組とフォールバック）
@@ -84,7 +89,7 @@ fn read_metrics(font: &Font, units_per_em: f32) -> FontMetrics {
 }
 
 // Unicode の Default_Ignorable_Code_Point（異体字セレクター・ZWJ など）
-fn is_default_ignorable(character: char) -> bool {
+pub(crate) fn is_default_ignorable(character: char) -> bool {
     matches!(
         character,
         '\u{00AD}'

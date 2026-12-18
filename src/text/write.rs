@@ -7,7 +7,7 @@ use crate::math::Vector3f;
 use crate::object::{Object2D, Object3D, ObjectId, stroke};
 use crate::resource::ResourceManager;
 use crate::text::bitmap::{BitmapKey, Hinting};
-use crate::text::layout::{PlacedGlyph, PlacedLine, TextLayout, TextRow};
+use crate::text::layout::{Orientation, PlacedGlyph, PlacedLine, TextLayout, TextRow};
 use crate::text::vector::{GlyphShape, ShapeKey, signed_area, size_stage};
 use crate::vertex::Vertex;
 
@@ -45,7 +45,7 @@ impl GlyphMethod {
 // 書き込みの設定。変えても整形し直さない
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct TextWrite {
-    // 1 行目の上端の左端（§13 位置と揃え）
+    // 横書きは 1 行目の上端の左端、縦書きは並べた物全体の左上（§13 位置と揃え・縦書き）
     pub position: Vector3f,
     // 書式で色を上書きしていない字の色
     pub color: Color,
@@ -268,6 +268,8 @@ struct Placement {
     origin_y: f32,
     size: f32,
     italic: f32,
+    // 原点のまわりに右へ 90 度寝かせる（§13 縦書き）
+    rotated: bool,
 }
 
 impl Writer<'_> {
@@ -309,7 +311,13 @@ impl Writer<'_> {
 
         let body = resources.vector_shape(&body_key);
         let outline = outline_key.map(|key| resources.vector_shape(&key));
-        let placement = Placement { origin_x: glyph.position.x, origin_y: glyph.position.y, size: glyph.size, italic: style.synthetic_italic };
+        let placement = Placement {
+            origin_x: glyph.position.x,
+            origin_y: glyph.position.y,
+            size: glyph.size,
+            italic: style.synthetic_italic,
+            rotated: glyph.rotated,
+        };
 
         // 影 → 縁取り → 字 の順（§13 書式の作り方）
         if let Some(shadow) = style.shadow {
@@ -376,7 +384,7 @@ impl Writer<'_> {
     // 影 → 縁取り → 字 の順に四角形を書く（Bitmap / Sdf / Msdf で共通）
     fn glyph_quads<T: TextObject>(&self, object: &mut T, glyph: &PlacedGlyph, body: GlyphQuad, outline: Option<GlyphQuad>, color: Color) {
         let style = glyph.style;
-        let (x, y, italic) = (glyph.position.x, glyph.position.y, style.synthetic_italic);
+        let (x, y, italic, rotated) = (glyph.position.x, glyph.position.y, style.synthetic_italic, glyph.rotated);
 
         if let Some(shadow) = style.shadow {
             let [dx, dy] = shadow.offset();
@@ -387,21 +395,22 @@ impl Writer<'_> {
             };
 
             if let Some(outline) = outline {
-                self.quad(object, outline, shadow_x, shadow_y, italic, shadow_color);
+                self.quad(object, outline, shadow_x, shadow_y, italic, rotated, shadow_color);
             }
-            self.quad(object, body, shadow_x, shadow_y, italic, shadow_color);
+            self.quad(object, body, shadow_x, shadow_y, italic, rotated, shadow_color);
         }
 
         if let (Some(outline), Some(outline_color)) = (outline, style.outline) {
-            self.quad(object, outline, x, y, italic, with_alpha(outline_color, 1.0 - style.ghost));
+            self.quad(object, outline, x, y, italic, rotated, with_alpha(outline_color, 1.0 - style.ghost));
         }
 
-        self.quad(object, body, x, y, italic, color);
+        self.quad(object, body, x, y, italic, rotated, color);
     }
 
     // グリフの原点（TextLayout の座標）から、画素の位置だけずらした四角形を書く。Bitmap は原点を 1 / pixel_scale の格子に丸める
-    // uv は左上が (0, 0)。normal.x はグリフの番号、normal.y は境目を外にずらす量（em）
-    fn quad<T: TextObject>(&self, object: &mut T, quad: GlyphQuad, origin_x: f32, origin_y: f32, italic: f32, color: Color) {
+    // uv は左上が (0, 0)。normal.x はグリフの番号、normal.y は境目を外にずらす量（em）。rotated なら原点のまわりに右へ 90 度寝かせる
+    #[allow(clippy::too_many_arguments)]
+    fn quad<T: TextObject>(&self, object: &mut T, quad: GlyphQuad, origin_x: f32, origin_y: f32, italic: f32, rotated: bool, color: Color) {
         if quad.slot == 0 {
             return;
         }
@@ -421,6 +430,7 @@ impl Writer<'_> {
             // y は画素の下向き。ベースラインからの高さは -y
             let layout_x = (x - italic * y) / scale;
             let layout_y = y / scale;
+            let (layout_x, layout_y) = if rotated { (-layout_y, layout_x) } else { (layout_x, layout_y) };
             let vertex_y = match self.write.y_axis {
                 YAxis::Down => snapped_y + layout_y,
                 YAxis::Up => snapped_y - layout_y,
@@ -442,9 +452,10 @@ impl Writer<'_> {
         let base = object.written_vertex_count() as u32;
 
         for &[x, y] in &shape.vertices {
-            let layout_x = placement.origin_x + (x + placement.italic * y) * placement.size;
-            let layout_y = placement.origin_y - y * placement.size;
-            object.push_vertex(self.vertex(layout_x, layout_y, color));
+            let (offset_x, offset_y) = ((x + placement.italic * y) * placement.size, -y * placement.size);
+            // 回しても三角形の向きは変わらない
+            let (offset_x, offset_y) = if placement.rotated { (-offset_y, offset_x) } else { (offset_x, offset_y) };
+            object.push_vertex(self.vertex(placement.origin_x + offset_x, placement.origin_y + offset_y, color));
         }
 
         let flip = self.write.y_axis == YAxis::Down;
@@ -456,10 +467,12 @@ impl Writer<'_> {
         }
     }
 
-    // 送り幅 × 行の高さの四角形（§13 書き込み：write_text の細部）
+    // 送り幅 × 行の高さの四角形（§13 書き込み：write_text の細部）。縦書きは列の送り × クラスターの字の所
     fn hide_box<T: TextObject>(&self, object: &mut T, glyph: &PlacedGlyph, row: &TextRow, color: Color) {
-        let (left, right) = (glyph.position.x, glyph.position.x + glyph.advance);
-        let (top, bottom) = (row.top, row.top + row.height);
+        let ((left, right), (top, bottom)) = match self.layout.orientation() {
+            Orientation::Horizontal => ((glyph.position.x, glyph.position.x + glyph.advance), (row.top, row.top + row.height)),
+            Orientation::Vertical => ((row.bottom - row.height, row.bottom), self.layout.cluster_span(glyph.row, glyph.cluster)),
+        };
         let vertices = [(left, top), (right, top), (right, bottom), (left, bottom)].map(|(x, y)| self.vertex(x, y, color));
 
         write_counter_clockwise(object, &vertices, &[0, 1, 2, 0, 2, 3]);
@@ -471,8 +484,13 @@ impl Writer<'_> {
         let count = line.decoration.lines;
 
         for number in 0..count {
-            let y = line.start.y + (number as f32 - (count as f32 - 1.0) / 2.0) * line.thickness * 2.0;
-            let ends = [self.vertex(line.start.x, y, color), self.vertex(line.start.x + line.length, y, color)];
+            let offset = (number as f32 - (count as f32 - 1.0) / 2.0) * line.thickness * 2.0;
+            let (start, end) = match self.layout.orientation() {
+                Orientation::Horizontal => ((line.start.x, line.start.y + offset), (line.start.x + line.length, line.start.y + offset)),
+                // 縦書きの線は縦に引き、二重線は横に並べる
+                Orientation::Vertical => ((line.start.x + offset, line.start.y), (line.start.x + offset, line.start.y + line.length)),
+            };
+            let ends = [self.vertex(start.0, start.1, color), self.vertex(end.0, end.1, color)];
             let mesh = stroke::tessellate(&ends, &[], &[], line.thickness, line.decoration.joint_type, true, None);
 
             write_counter_clockwise(object, &mesh.vertices, &mesh.indices);

@@ -17,7 +17,7 @@ pub use format::{
     Formatted, LineDecoration, MARKER, NamedColor, ResetTarget, Shadow, TextFormat, TextFormatError,
     TextFormatErrorKind, Token,
 };
-pub use layout::{GlyphStyle, LineHeight, LineKind, PlacedGlyph, PlacedLine, TextAlign, TextLayout, TextRow, TextStyle};
+pub use layout::{GlyphStyle, LineHeight, LineKind, Orientation, PlacedGlyph, PlacedLine, TextAlign, TextLayout, TextRow, TextStyle};
 pub use write::{GlyphMethod, TextObject, TextWrite, YAxis, write_text};
 
 // グリフを作る側の設定（§13 CPU 側の設定）。ResourceConfig::text で受け取る
@@ -61,3 +61,6 @@ mod bitmap_tests;
 
 #[cfg(test)]
 mod sdf_tests;
+
+#[cfg(test)]
+mod vertical_tests;

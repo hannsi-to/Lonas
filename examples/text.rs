@@ -9,7 +9,7 @@ mod common;
 use lonas::lonas::{
     AntiAliasing, Blend, Camera2D, Camera3D, Color, CullMode, DrawManager2D, DrawManager3D, FontFamily, Formatted,
     GlyphMethod, GpuContext, Instance2D, Instance3D, InstanceId, LineHeight, Matrix4f, MemoryUpdateType, Object2D,
-    Object3D, ProjectionMode, Quaternion, ResourceManager, DrawView, SurfaceDraw, SurfaceId, TextAlign, TextLayout, TextStyle,
+    Object3D, ProjectionMode, Quaternion, Orientation, ResourceManager, DrawView, SurfaceDraw, SurfaceId, TextAlign, TextLayout, TextStyle,
     TextWrite, Vector2f, Vector3f, VertexLayout, YAxis, write_text,
 };
 use lonas::wgsl::{Dimension, text_shader};
@@ -74,6 +74,7 @@ impl State {
             align: TextAlign::Left,
             bold_weight: 0.03,
             outline_width: 0.06,
+            orientation: Orientation::Horizontal,
         };
         let formatted = Formatted::parse(TEXT).unwrap();
         let layout_2d = resources.layout_text(&style, &formatted);

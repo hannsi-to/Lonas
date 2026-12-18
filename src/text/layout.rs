@@ -1,6 +1,7 @@
 // 整形・折り返し・揃え（§13 整形と書き込みの分け方・整形・折り返し・位置と揃え・整形の結果）
 // 文字列か書式が変わった時だけ呼ぶ。毎フレームの書き込み（write_text）は、ここで作った TextLayout を写すだけ
 
+use std::cell::Cell;
 use std::ops::Range;
 
 use harfrust::{Buffer, BufferFlags, Direction, ShapeOptions, ShaperFont};
@@ -9,7 +10,7 @@ use unicode_linebreak::{BreakOpportunity, linebreaks};
 use crate::color::Color;
 use crate::math::{Rect, Vector2f};
 use crate::resource::{FontId, ResourceManager};
-use crate::text::font::{Face, FontFamily, FontMetrics};
+use crate::text::font::{Face, FontFamily, FontMetrics, is_default_ignorable};
 use crate::text::format::{Formatted, LineDecoration, ResetTarget, Shadow, TextFormat, Token};
 
 // 整形の設定。書き込みの設定（色・位置など）は TextWrite に置く
@@ -29,6 +30,19 @@ pub struct TextStyle {
     pub bold_weight: f32,
     // TextFormat::Outline の太さ（em に対する割合）
     pub outline_width: f32,
+    // 横書きか縦書きか（§13 縦書き）。縦書きでは max_width は 1 行（列）の長さ、align は上・中・下、
+    // line_height は列の送り、letter_spacing は字の縦の間になる
+    pub orientation: Orientation,
+}
+
+// 書く向き（§13 縦書き）
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Orientation {
+    // 左から右へ字を並べ、行を上から下へ送る
+    #[default]
+    Horizontal,
+    // 上から下へ字を並べ、行（列）を右から左へ送る（日本語の普通の縦書き）
+    Vertical,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -64,7 +78,7 @@ pub struct GlyphStyle {
     pub outline: Option<Color>,
 }
 
-// 置いたグリフ。座標は y が下向きで、1 行目の上端の左端が原点（§13 整形の結果）
+// 置いたグリフ。座標は y が下向きで、横書きは 1 行目の上端の左端、縦書きは並べた物全体の左上が原点（§13 整形の結果）
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct PlacedGlyph {
     // 実際に使った書体（フォールバック・太字・斜体の書体を選んだ後）
@@ -81,6 +95,8 @@ pub struct PlacedGlyph {
     pub cluster: usize,
     pub row: usize,
     pub style: GlyphStyle,
+    // 縦書きで、原点のまわりに右へ 90 度寝かせて書く（英字・数字など。§13 縦書き）
+    pub rotated: bool,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -94,7 +110,7 @@ pub enum LineKind {
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct PlacedLine {
     pub kind: LineKind,
-    // 線の中心の左端
+    // 線の中心の左端。縦書きでは線の中心の上端で、length は下へ向かう長さ
     pub start: Vector2f,
     pub length: f32,
     // LineDecoration::line_width × FontSize
@@ -106,6 +122,8 @@ pub struct PlacedLine {
 }
 
 // 1 行分の位置と大きさ。空の行も 1 行
+// 縦書きでは 1 列分で、軸を入れ替えて読む：top・baseline・bottom は列の左端・中心の線・右端の x、
+// height は列の送り、x は揃えを反映した列の上端の y、width は列の長さ（§13 縦書き）
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct TextRow {
     pub top: f32,
@@ -129,11 +147,13 @@ pub struct TextLayout {
     size: Vector2f,
     bold_weight: f32,
     outline_width: f32,
+    orientation: Orientation,
     // 行ごとのカーソルを置ける場所（caret_rect・hit_test）
     carets: Vec<RowCarets>,
 }
 
-// 1 行のカーソルを置ける場所。stops はクラスターの始まりと行の終わりの (バイト位置, x)。左から右の順
+// 1 行のカーソルを置ける場所。stops はクラスターの始まりと行の終わりの (バイト位置, 字を並べる向きの位置)。
+// 横書きは x で左から右、縦書きは y で上から下の順
 #[derive(Clone, Debug, PartialEq)]
 struct RowCarets {
     start: usize,
@@ -142,30 +162,48 @@ struct RowCarets {
 }
 
 impl TextLayout {
-    // byte_index の字の前に置くカーソルの四角（§13 カーソルと押した所）。座標は glyphs と同じ（1 行目の上端の左端が原点、y が下向き）
-    // 幅は 0、高さは行の上端から下端（TextRow::top〜bottom）。byte_index は書式を除いた文字列（Formatted::plain_text）のバイト位置
-    // クラスターの途中（合字・絵文字の途中など）はそのクラスターの前に、文字列の長さを超える値は文字列の終わりに置く
+    // byte_index の字の前に置くカーソルの四角（§13 カーソルと押した所）。座標は glyphs と同じ（y が下向き）
+    // 横書きは幅 0、高さは行の上端から下端（TextRow::top〜bottom）。縦書きは横の棒で、高さ 0、幅は列の左端から右端
+    // byte_index は書式を除いた文字列（Formatted::plain_text）のバイト位置
+    // クラスターの途中（合字・絵文字・縦中横の途中など）はそのクラスターの前に、文字列の長さを超える値は文字列の終わりに置く
     // 折り返した所は次の行の頭に置く
     pub fn caret_rect(&self, byte_index: usize) -> Rect {
-        let (row, x) = self.caret_position(byte_index);
+        let (row, position) = self.caret_position(byte_index);
         let row = &self.rows[row];
 
-        Rect::new(x, row.top, 0.0, row.bottom - row.top)
+        match self.orientation {
+            Orientation::Horizontal => Rect::new(position, row.top, 0.0, row.bottom - row.top),
+            Orientation::Vertical => Rect::new(row.top, position, row.bottom - row.top, 0.0),
+        }
     }
 
     // point に一番近い字の間のバイト位置（§13 カーソルと押した所）。座標は glyphs と同じ
-    // y で行を選び（行の上端から次の行の上端まで。1 行目より上は 1 行目、最後の行より下は最後の行）、その行の字の間で x が一番近い所を返す
+    // 横書きは y で行を選び（行の上端から次の行の上端まで。1 行目より上は 1 行目、最後の行より下は最後の行）、その行の字の間で x が一番近い所を返す
+    // 縦書きは x で列を選び（列の右端から次の列の右端まで。1 列目より右は 1 列目、最後の列より左は最後の列）、その列の字の間で y が一番近い所を返す
     pub fn hit_test(&self, point: Vector2f) -> usize {
-        let row = self.rows.iter().skip(1).position(|row| point.y < row.top).unwrap_or(self.rows.len() - 1);
+        let last = self.rows.len() - 1;
+        let (row, along) = match self.orientation {
+            Orientation::Horizontal => (self.rows.iter().skip(1).position(|row| point.y < row.top).unwrap_or(last), point.x),
+            Orientation::Vertical => (self.rows.iter().skip(1).position(|row| point.x > row.bottom).unwrap_or(last), point.y),
+        };
         let stops = &self.carets[row].stops;
 
         stops
             .iter()
-            .min_by(|a, b| (a.1 - point.x).abs().total_cmp(&(b.1 - point.x).abs()))
+            .min_by(|a, b| (a.1 - along).abs().total_cmp(&(b.1 - along).abs()))
             .map_or(self.carets[row].start, |&(byte, _)| byte)
     }
 
-    // byte_index を置く行と x
+    // 縦書きで、クラスターの字の所（列の中の上端と下端の y）。HideBox の箱に使う
+    pub(crate) fn cluster_span(&self, row: usize, cluster: usize) -> (f32, f32) {
+        let stops = &self.carets[row].stops;
+        let index = stops.iter().position(|&(byte, _)| byte == cluster).unwrap_or(0);
+        let start = stops[index].1;
+
+        (start, stops.get(index + 1).map_or(start, |&(_, end)| end))
+    }
+
+    // byte_index を置く行と、字を並べる向きの位置（横書きは x、縦書きは y）
     fn caret_position(&self, byte_index: usize) -> (usize, f32) {
         let carets = &self.carets;
         // 行の中（折り返した所は次の行）、行の終わり（段落の終わり・空の行）、改行の文字の中（前の行の終わり）の順に探す
@@ -185,12 +223,17 @@ impl TextLayout {
         (row, x)
     }
 
-    // (幅, 高さ)。幅は一番長い行の幅、高さは最後の行の下端まで（§13 位置と揃え）
+    // (幅, 高さ)。横書きは幅が一番長い行の幅、高さが最後の行の下端まで（§13 位置と揃え）
+    // 縦書きは幅が 1 列目の右端から最後の列の左端まで、高さが一番長い列の長さ（§13 縦書き）
     pub fn size(&self) -> Vector2f {
         self.size
     }
 
-    // 書く順（行の順、行の中は左から右）
+    pub fn orientation(&self) -> Orientation {
+        self.orientation
+    }
+
+    // 書く順（行の順、行の中は字の順）
     pub fn glyphs(&self) -> &[PlacedGlyph] {
         &self.glyphs
     }
@@ -231,6 +274,7 @@ struct FormatState {
     overline: Option<LineDecoration>,
     space_x: Option<f32>,
     space_y: Option<f32>,
+    tate_chu_yoko: bool,
 }
 
 impl FormatState {
@@ -252,6 +296,7 @@ impl FormatState {
             TextFormat::Outline(color) => self.outline = Some(color),
             TextFormat::SpaceX(value) => self.space_x = Some(value),
             TextFormat::SpaceY(value) => self.space_y = Some(value),
+            TextFormat::TateChuYoko => self.tate_chu_yoko = true,
             TextFormat::Reset(target) => self.reset(target),
 
             other => return Some(other),
@@ -277,6 +322,7 @@ impl FormatState {
             ResetTarget::Outline => self.outline = None,
             ResetTarget::SpaceX => self.space_x = None,
             ResetTarget::SpaceY => self.space_y = None,
+            ResetTarget::TateChuYoko => self.tate_chu_yoko = false,
         }
     }
 
@@ -369,7 +415,9 @@ impl FlatText {
 
 // ---- 整形 ----
 
-// 整形したグリフ。x はクラスターの左端からの位置
+// 整形したグリフ
+// 横書き：x_offset・y_offset は送りの位置からのずれ（y は上向き、フォントの座標の向き）。送りはグリフごとに advance ずつ進む
+// 縦書き：x_offset は列の中心の線からの x、y_offset はクラスターの上端からの y（下向き）。クラスターの中の送りを済ませた値
 #[derive(Copy, Clone, Debug)]
 struct ShapedGlyph {
     // TextStyle::families の番号
@@ -379,14 +427,18 @@ struct ShapedGlyph {
     x_offset: f32,
     y_offset: f32,
     advance: f32,
+    // 縦書きで、右へ 90 度寝かせる
+    rotated: bool,
+    // 字の大きさに掛ける値。縦中横で 1 字の所に収める時だけ 1 より小さい
+    scale: f32,
 }
 
-// クラスター（HarfRust の cluster）。折り返しの最小の単位
+// クラスター（HarfRust の cluster）。折り返しの最小の単位。縦中横は並び全体で 1 つ
 #[derive(Clone, Debug)]
 struct Cluster {
     range: Range<usize>,
     glyphs: Vec<ShapedGlyph>,
-    // グリフの送り幅の和
+    // 字を並べる向きの送り（横書きはグリフの送り幅の和。縦中横は 1 em）
     advance: f32,
     // 後ろに足す字間（SpaceX / letter_spacing）
     spacing: f32,
@@ -400,12 +452,29 @@ impl Cluster {
     }
 }
 
+// HarfRust に渡す並びの種類（§13 縦書き）
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum RunKind {
+    Horizontal,
+    // 縦書きで立てる字。上から下へ整形し、vert を使う
+    Upright,
+    // 縦書きで寝かせる字。横に整形し、右へ 90 度寝かせる
+    Rotated,
+    // 縦中横。横に整形し、1 em の所に横に並べる
+    Combined,
+}
+
+// 縦中横で 1 字の所に入れる字の数の上限。超えたらふつうの縦書きで並べ、警告する
+pub(crate) const MAX_TATE_CHU_YOKO: usize = 4;
+
 struct Layouter<'a> {
     resources: &'a ResourceManager,
     style: &'a TextStyle,
     flat: FlatText,
     // 行送り・線の位置に使う（先頭の FontFamily の regular、§13 フォントの組とフォールバック）
     metrics: FontMetrics,
+    // 4 字を超える縦中横があった。layout_text 1 回につき 1 度だけ警告する
+    long_tate_chu_yoko: Cell<bool>,
 }
 
 impl ResourceManager {
@@ -419,6 +488,7 @@ impl ResourceManager {
             style,
             flat: FlatText::new(formatted),
             metrics: self.font(style.families[0].regular).metrics,
+            long_tate_chu_yoko: Cell::new(false),
         };
 
         layouter.layout()
@@ -486,6 +556,10 @@ impl Layouter<'_> {
         for paragraph in self.paragraphs() {
             let clusters = self.shape_paragraph(paragraph.clone());
             self.break_lines(paragraph, clusters, &mut rows);
+        }
+
+        if self.long_tate_chu_yoko.get() {
+            log::warn!("縦中横は {MAX_TATE_CHU_YOKO} 字までです。超えた所はふつうの縦書きで並べました（§13 縦書き）");
         }
 
         self.place(rows)
@@ -558,15 +632,68 @@ impl Layouter<'_> {
         (size.to_bits(), fonts)
     }
 
-    // 区間を先頭の FontFamily で整形してクラスターを求め、クラスターごとに FontFamily を選び、
-    // 同じ FontFamily が続く範囲ごとに整形し直す（§13 フォントの組とフォールバック）
+    // 区間を整形してクラスターにする。縦書きでは、立てる字・寝かせる字・縦中横の並びに分けてから整形する（§13 縦書き）
     fn shape_segment(&self, paragraph: &Range<usize>, segment: Range<usize>, clusters: &mut Vec<Cluster>) {
-        let state = *self.flat.state_at(segment.start);
+        if self.style.orientation == Orientation::Horizontal {
+            self.shape_run(paragraph, segment, RunKind::Horizontal, clusters);
+            return;
+        }
+
+        for (range, kind) in self.vertical_runs(segment, true) {
+            if kind != RunKind::Combined {
+                self.shape_run(paragraph, range, kind, clusters);
+                continue;
+            }
+
+            let count = self.flat.text[range.clone()].chars().filter(|&character| !is_default_ignorable(character)).count();
+            if count <= MAX_TATE_CHU_YOKO {
+                self.shape_combined(paragraph, range, clusters);
+                continue;
+            }
+
+            // 長すぎる縦中横は、ふつうの縦書きで並べる
+            self.long_tate_chu_yoko.set(true);
+            for (range, kind) in self.vertical_runs(range, false) {
+                self.shape_run(paragraph, range, kind, clusters);
+            }
+        }
+    }
+
+    // 縦書きの区間を、立てる字・寝かせる字・縦中横（combine の時だけ）の並びに分ける。結合文字・異体字セレクターなどは前の字に従う
+    fn vertical_runs(&self, segment: Range<usize>, combine: bool) -> Vec<(Range<usize>, RunKind)> {
+        let mut runs: Vec<(Range<usize>, RunKind)> = Vec::new();
+        let mut previous = RunKind::Upright;
+
+        for (offset, character) in self.flat.text[segment.clone()].char_indices() {
+            let position = segment.start + offset;
+            let end = position + character.len_utf8();
+            let orientation = match sideways(character) {
+                Some(true) => RunKind::Rotated,
+                Some(false) => RunKind::Upright,
+                None => previous,
+            };
+            previous = orientation;
+            let kind = if combine && self.flat.state_at(position).tate_chu_yoko { RunKind::Combined } else { orientation };
+
+            match runs.last_mut() {
+                Some((range, last)) if *last == kind => range.end = end,
+                _ => runs.push((position..end, kind)),
+            }
+        }
+
+        runs
+    }
+
+    // 並びを先頭の FontFamily で整形してクラスターを求め、クラスターごとに FontFamily を選び、
+    // 同じ FontFamily が続く範囲ごとに整形し直す（§13 フォントの組とフォールバック）
+    fn shape_run(&self, paragraph: &Range<usize>, run: Range<usize>, kind: RunKind, clusters: &mut Vec<Cluster>) {
+        let direction = if kind == RunKind::Upright { Direction::TopToBottom } else { Direction::LeftToRight };
+        let state = *self.flat.state_at(run.start);
         let families = &self.style.families;
-        let first = self.shape(paragraph, segment.clone(), 0, &state);
+        let first = self.shape(paragraph, run.clone(), 0, &state, direction);
 
         let mut choices: Vec<(Range<usize>, usize)> = Vec::new();
-        for range in cluster_ranges(&first, segment.end) {
+        for range in cluster_ranges(&first, run.end) {
             let family = self.family_for(&self.flat.text[range.clone()], &state);
 
             match choices.last_mut() {
@@ -578,11 +705,11 @@ impl Layouter<'_> {
         let glyphs = if families.len() == 1 || matches!(choices.as_slice(), [(_, 0)]) {
             first
         } else {
-            choices.into_iter().flat_map(|(range, family)| self.shape(paragraph, range, family, &state)).collect()
+            choices.into_iter().flat_map(|(range, family)| self.shape(paragraph, range, family, &state, direction)).collect()
         };
 
         let size = state.size.unwrap_or(self.style.size);
-        let ranges = cluster_ranges(&glyphs, segment.end);
+        let ranges = cluster_ranges(&glyphs, run.end);
         let mut glyphs = glyphs.into_iter().peekable();
 
         for range in ranges {
@@ -594,10 +721,16 @@ impl Layouter<'_> {
                 cluster_glyphs.push(glyph);
             }
 
+            let advance = match kind {
+                RunKind::Horizontal => cluster_glyphs.iter().map(|glyph| glyph.advance).sum(),
+                RunKind::Upright => upright_glyphs(&mut cluster_glyphs),
+                RunKind::Rotated => self.rotated_glyphs(&mut cluster_glyphs, size),
+                RunKind::Combined => unreachable!("縦中横は shape_combined で整形する"),
+            };
             let text = &self.flat.text[range.clone()];
 
             clusters.push(Cluster {
-                advance: cluster_glyphs.iter().map(|glyph| glyph.advance).sum(),
+                advance,
                 spacing: cluster_state.space_x.unwrap_or(self.style.letter_spacing),
                 glyphs: cluster_glyphs,
                 size,
@@ -605,6 +738,60 @@ impl Layouter<'_> {
                 range,
             });
         }
+    }
+
+    // 寝かせる字：横に整形したグリフを、em の箱の上下の中央が列の中心に来るように置き、送りを y に移す
+    fn rotated_glyphs(&self, glyphs: &mut [ShapedGlyph], size: f32) -> f32 {
+        let mut pen = 0.0;
+
+        for glyph in glyphs {
+            let metrics = self.resources.font(glyph.face.font).metrics;
+            // 右へ寝かせると、フォントの上（y）は右（x）を向く
+            let x = -(metrics.ascender + metrics.descender) / 2.0 * size + glyph.y_offset;
+
+            glyph.y_offset = pen + glyph.x_offset;
+            glyph.x_offset = x;
+            glyph.rotated = true;
+            pen += glyph.advance;
+        }
+
+        pen
+    }
+
+    // 縦中横：並びを横に整形し、1 em の所に横に並べる。幅が 1 em を超えれば、収まるように字を縮める（§13 縦書き）
+    fn shape_combined(&self, paragraph: &Range<usize>, run: Range<usize>, clusters: &mut Vec<Cluster>) {
+        let families = &self.style.families;
+        let state = *self.flat.state_at(run.start);
+        let size = state.size.unwrap_or(self.style.size);
+        let family = self.family_for(&self.flat.text[run.clone()], &state);
+        let shaped = self.shape(paragraph, run.clone(), family, &state, Direction::LeftToRight);
+        let width: f32 = shaped.iter().map(|(_, glyph)| glyph.advance).sum();
+        let scale = if width > size { size / width } else { 1.0 };
+        let metrics = self.resources.font(families[family].regular).metrics;
+        // 縮めた字の em の箱の上下の中央を、1 em の所の中央に置く
+        let baseline = size / 2.0 + (metrics.ascender + metrics.descender) / 2.0 * size * scale;
+        let mut pen = -width * scale / 2.0;
+        let mut glyphs = Vec::with_capacity(shaped.len());
+
+        for (cluster, mut glyph) in shaped {
+            let cluster_state = self.flat.state_at(cluster);
+            glyph.face = families[glyph.family].select(cluster_state.bold, cluster_state.italic());
+            glyph.x_offset = pen + glyph.x_offset * scale;
+            glyph.y_offset = baseline - glyph.y_offset * scale;
+            glyph.advance *= scale;
+            glyph.scale = scale;
+            pen += glyph.advance;
+            glyphs.push(glyph);
+        }
+
+        clusters.push(Cluster {
+            spacing: state.space_x.unwrap_or(self.style.letter_spacing),
+            advance: size,
+            glyphs,
+            size,
+            whitespace: false,
+            range: run,
+        });
     }
 
     // クラスターのすべての文字を持つ最初の FontFamily。どれにもなければ先頭（.notdef を描く）
@@ -620,11 +807,20 @@ impl Layouter<'_> {
     }
 
     // HarfRust で整形する。返すのは (クラスターの始まりのバイト位置, グリフ)
-    fn shape(&self, paragraph: &Range<usize>, range: Range<usize>, family: usize, state: &FormatState) -> Vec<(usize, ShapedGlyph)> {
+    // TopToBottom では HarfRust が vert を使う。送りは vmtx の値で、フォントに vmtx がなければ 1 em（§13 縦書き）
+    fn shape(
+        &self,
+        paragraph: &Range<usize>,
+        range: Range<usize>,
+        family: usize,
+        state: &FormatState,
+        direction: Direction,
+    ) -> Vec<(usize, ShapedGlyph)> {
         let text = &self.flat.text;
         let face = self.style.families[family].select(state.bold, state.italic());
         let font = self.resources.font(face.font);
-        let scale = state.size.unwrap_or(self.style.size) / font.units_per_em;
+        let size = state.size.unwrap_or(self.style.size);
+        let scale = size / font.units_per_em;
 
         let mut buffer = Buffer::new();
         for (offset, character) in text[range.clone()].char_indices() {
@@ -638,8 +834,8 @@ impl Layouter<'_> {
         flags.set(BufferFlags::END_OF_TEXT, range.end == paragraph.end);
         buffer.set_flags(flags);
         buffer.guess_segment_properties();
-        // 左から右の横書きだけを扱う（§13 整形・折り返し）
-        buffer.set_direction(Direction::LeftToRight);
+        // 横書きと寝かせる字は左から右、縦書きの立てる字は上から下（§13 整形・折り返し・縦書き）
+        buffer.set_direction(direction);
 
         let shaper = ShaperFont::new(&font.font);
         harfrust::shape(&shaper, &mut buffer, ShapeOptions::new()).expect("HarfRust の整形に失敗しました");
@@ -649,13 +845,25 @@ impl Layouter<'_> {
             .iter()
             .zip(buffer.glyph_positions())
             .map(|(info, position)| {
+                let advance = if direction == Direction::TopToBottom {
+                    match position.y_advance {
+                        0 => 0.0,
+                        // HarfRust の縦の送りは上向きの座標で負
+                        advance if font.has_vmtx => -advance as f32 * scale,
+                        _ => size,
+                    }
+                } else {
+                    position.x_advance as f32 * scale
+                };
                 let glyph = ShapedGlyph {
                     family,
                     face,
                     glyph_id: info.glyph_id,
                     x_offset: position.x_offset as f32 * scale,
                     y_offset: position.y_offset as f32 * scale,
-                    advance: position.x_advance as f32 * scale,
+                    advance,
+                    rotated: false,
+                    scale: 1.0,
                 };
 
                 (info.cluster as usize, glyph)
@@ -731,10 +939,22 @@ impl Layouter<'_> {
         }
     }
 
-    // 行の高さ・揃えを決め、グリフと線を置く（§13 位置と揃え）
+    // 行送り（LineHeight の値）。縦書きでは列の送り
+    fn row_height(&self, size: f32) -> f32 {
+        let metrics = self.metrics;
+
+        match self.style.line_height {
+            LineHeight::Font(scale) => (metrics.ascender - metrics.descender + metrics.line_gap) * scale * size,
+            LineHeight::Fixed(height) => height,
+        }
+    }
+
+    // 行の高さ・揃えを決め、グリフと線を置く（§13 位置と揃え・縦書き）
     fn place(&self, pending: Vec<PendingRow>) -> TextLayout {
         let metrics = self.metrics;
-        let width = pending.iter().map(|row| row.width).fold(0.0, f32::max);
+        let vertical = self.style.orientation == Orientation::Vertical;
+        // 一番長い行の長さ（横書きは幅、縦書きは高さ）
+        let length = pending.iter().map(|row| row.width).fold(0.0, f32::max);
         let mut layout = TextLayout {
             glyphs: Vec::new(),
             lines: Vec::new(),
@@ -742,32 +962,44 @@ impl Layouter<'_> {
             size: Vector2f::ZERO,
             bold_weight: self.style.bold_weight,
             outline_width: self.style.outline_width,
+            orientation: self.style.orientation,
             carets: Vec::new(),
         };
-        let mut top = 0.0;
 
-        for (row_index, row) in pending.iter().enumerate() {
-            let height = match self.style.line_height {
-                LineHeight::Font(scale) => (metrics.ascender - metrics.descender + metrics.line_gap) * scale * row.size,
-                LineHeight::Fixed(height) => height,
-            };
-            let baseline = top + metrics.ascender * row.size;
-            let x = match self.style.align {
+        // 行を送る向きの、行の始まりの位置と行送り。横書きは上から下へ、縦書きは 1 列目の右端から左へ測る
+        let mut block = 0.0;
+        let mut blocks = Vec::with_capacity(pending.len());
+        for row in &pending {
+            let height = self.row_height(row.size);
+            blocks.push((block, height));
+            block += height + row.space_y;
+        }
+
+        // 縦書き：全体の幅。1 列目の右端の x で、最後の列の左端が 0 になる
+        let width = match (pending.last(), blocks.last()) {
+            (Some(row), Some(&(start, _))) => start + (metrics.ascender - metrics.descender) * row.size,
+            _ => 0.0,
+        };
+
+        for (row_index, (row, &(block, height))) in pending.iter().zip(&blocks).enumerate() {
+            let thickness = (metrics.ascender - metrics.descender) * row.size;
+            let start = match self.style.align {
                 TextAlign::Left => 0.0,
-                TextAlign::Center => (width - row.width) / 2.0,
-                TextAlign::Right => width - row.width,
+                TextAlign::Center => (length - row.width) / 2.0,
+                TextAlign::Right => length - row.width,
             };
+            let text_row = if vertical {
+                let right = width - block;
+                TextRow { top: right - thickness, baseline: right - thickness / 2.0, bottom: right, height, x: start, width: row.width }
+            } else {
+                let baseline = block + metrics.ascender * row.size;
+                TextRow { top: block, baseline, bottom: baseline - metrics.descender * row.size, height, x: start, width: row.width }
+            };
+            // 横書きはベースラインの y、縦書きは列の中心の線の x
+            let cross = text_row.baseline;
+            layout.rows.push(text_row);
 
-            layout.rows.push(TextRow {
-                top,
-                baseline,
-                bottom: baseline - metrics.descender * row.size,
-                height,
-                x,
-                width: row.width,
-            });
-
-            let mut pen = x;
+            let mut pen = start;
             let mut open: [Option<(LineRun, f32)>; 3] = [None; 3];
             let mut stops = Vec::with_capacity(row.clusters.len() + 1);
 
@@ -788,7 +1020,7 @@ impl Layouter<'_> {
 
                     for kind in 0..LINE_KINDS.len() {
                         if open[kind].map(|(run, _)| run) != desired[kind] {
-                            self.close_line(&mut layout, kind, open[kind].take(), pen, baseline, row_index);
+                            self.close_line(&mut layout, kind, open[kind].take(), pen, cross, row_index);
                             open[kind] = desired[kind].map(|run| (run, pen));
                         }
                     }
@@ -796,11 +1028,17 @@ impl Layouter<'_> {
 
                 let mut glyph_pen = pen;
                 for glyph in &cluster.glyphs {
+                    let position = if vertical {
+                        Vector2f::new(cross + glyph.x_offset, pen + glyph.y_offset)
+                    } else {
+                        Vector2f::new(glyph_pen + glyph.x_offset, cross - glyph.y_offset)
+                    };
+
                     layout.glyphs.push(PlacedGlyph {
                         font: glyph.face.font,
                         glyph_id: glyph.glyph_id,
-                        position: Vector2f::new(glyph_pen + glyph.x_offset, baseline - glyph.y_offset),
-                        size: cluster.size,
+                        position,
+                        size: cluster.size * glyph.scale,
                         advance: glyph.advance,
                         cluster: cluster.range.start,
                         row: row_index,
@@ -814,6 +1052,7 @@ impl Layouter<'_> {
                             shadow: state.shadow,
                             outline: state.outline,
                         },
+                        rotated: glyph.rotated,
                     });
                     glyph_pen += glyph.advance;
                 }
@@ -822,23 +1061,23 @@ impl Layouter<'_> {
 
                 if cluster_index + 1 == row.visible {
                     for (kind, run) in open.iter_mut().enumerate() {
-                        self.close_line(&mut layout, kind, run.take(), pen, baseline, row_index);
+                        self.close_line(&mut layout, kind, run.take(), pen, cross, row_index);
                     }
                 }
             }
 
             stops.push((row.end, pen));
             layout.carets.push(RowCarets { start: row.start, end: row.end, stops });
-            top += height + row.space_y;
         }
 
         let last = layout.rows.last().expect("行は常に 1 つ以上ある");
-        layout.size = Vector2f::new(width, last.bottom);
+        layout.size = if vertical { Vector2f::new(width, length) } else { Vector2f::new(length, last.bottom) };
 
         layout
     }
 
-    fn close_line(&self, layout: &mut TextLayout, kind: usize, open: Option<(LineRun, f32)>, end: f32, baseline: f32, row: usize) {
+    // cross は横書きならベースラインの y、縦書きなら列の中心の線の x。start・end は字を並べる向きの位置
+    fn close_line(&self, layout: &mut TextLayout, kind: usize, open: Option<(LineRun, f32)>, end: f32, cross: f32, row: usize) {
         let Some((run, start)) = open else {
             return;
         };
@@ -851,10 +1090,17 @@ impl Layouter<'_> {
             LineKind::Strikethrough => metrics.strikeout_position,
             LineKind::Overline => metrics.ascender,
         };
+        let origin = match self.style.orientation {
+            Orientation::Horizontal => Vector2f::new(start, cross - position * run.size),
+            // 寝かせた字と同じく、フォントの上は右を向く。下線は列の左、上線は列の右に付く
+            Orientation::Vertical => {
+                Vector2f::new(cross + (position - (metrics.ascender + metrics.descender) / 2.0) * run.size, start)
+            }
+        };
 
         layout.lines.push(PlacedLine {
             kind,
-            start: Vector2f::new(start, baseline - position * run.size),
+            start: origin,
             length: end - start,
             thickness: run.decoration.line_width * run.size,
             decoration: run.decoration,
@@ -875,6 +1121,7 @@ pub(crate) fn segments_for_tests(resources: &ResourceManager, style: &TextStyle,
         style,
         flat: FlatText::new(formatted),
         metrics: resources.font(style.families[0].regular).metrics,
+        long_tate_chu_yoko: Cell::new(false),
     };
 
     layouter.paragraphs().into_iter().flat_map(|paragraph| layouter.segments(paragraph)).collect()
@@ -886,4 +1133,71 @@ fn cluster_ranges(glyphs: &[(usize, ShapedGlyph)], end: usize) -> Vec<Range<usiz
     starts.dedup();
 
     starts.iter().enumerate().map(|(index, &start)| start..starts.get(index + 1).copied().unwrap_or(end)).collect()
+}
+
+// 縦書きで立てる字：上から下へ整形したグリフの位置を、クラスターの上端からの y に直す
+fn upright_glyphs(glyphs: &mut [ShapedGlyph]) -> f32 {
+    let mut pen = 0.0;
+
+    for glyph in glyphs {
+        // HarfRust の縦のずれは上向き。縦の原点（字の上の中央）からのずれが入っている
+        glyph.y_offset = pen - glyph.y_offset;
+        pen += glyph.advance;
+    }
+
+    pen
+}
+
+// 縦書きで右へ 90 度寝かせる字か（UAX #50 の Vertical_Orientation が R の字。§13 縦書き）。
+// None は結合文字・異体字セレクターなど、前の字に従う字。U・Tu・Tr の字は立てる（Tu・Tr は vert で縦の形になる）
+// UAX #50 の表をそのまま持たず、主な範囲で分ける
+pub(crate) fn sideways(character: char) -> Option<bool> {
+    let code = character as u32;
+
+    if is_default_ignorable(character)
+        || matches!(
+            code,
+            0x0300..=0x036F
+                | 0x1AB0..=0x1AFF
+                | 0x1DC0..=0x1DFF
+                | 0x20D0..=0x20FF
+                | 0x3099..=0x309A
+                | 0xFE20..=0xFE2F
+                | 0x1F3FB..=0x1F3FF
+        )
+    {
+        return None;
+    }
+
+    let upright = matches!(
+        code,
+        0x00A7 | 0x00A9 | 0x00AE | 0x00B1 | 0x00BC..=0x00BE | 0x00D7 | 0x00F7
+            | 0x02EA..=0x02EB
+            | 0x1100..=0x11FF
+            | 0x1401..=0x167F
+            | 0x18B0..=0x18FF
+            | 0x2016 | 0x2020..=0x2021 | 0x2030..=0x2031 | 0x203B..=0x203C | 0x2042 | 0x2047..=0x2049 | 0x2051
+            | 0x2100..=0x2101 | 0x2103..=0x2109 | 0x210F | 0x2113..=0x2114 | 0x2116..=0x2117 | 0x211E..=0x2123
+            | 0x2125 | 0x2127 | 0x2129 | 0x212E | 0x2135..=0x213F | 0x2145..=0x214A | 0x214C..=0x214D
+            | 0x214F..=0x2189 | 0x218C..=0x218F
+            | 0x221E | 0x2234..=0x2235
+            | 0x2300..=0x2307 | 0x230C..=0x231F | 0x2322..=0x2323 | 0x2329..=0x232A | 0x237D..=0x239A
+            | 0x23BE..=0x23CD | 0x23CF | 0x23D1..=0x23DB | 0x23E2..=0x23FF
+            | 0x2400..=0x24FF | 0x25A0..=0x2619 | 0x2620..=0x2767 | 0x2776..=0x2793
+            | 0x2B12..=0x2B2F | 0x2B50..=0x2B59 | 0x2BB8..=0x2BFF
+            // CJK の記号・かな・漢字・注音・ハングルなど
+            | 0x2E80..=0xA4CF | 0xA960..=0xA97F | 0xAC00..=0xD7FF
+            // 私用領域・CJK 互換漢字
+            | 0xE000..=0xFAFF
+            | 0xFE10..=0xFE1F | 0xFE30..=0xFE6F
+            // 全角の英数字・記号
+            | 0xFF00..=0xFF60 | 0xFFE0..=0xFFE7 | 0xFFF0..=0xFFFD
+            // 絵文字・記号など
+            | 0x1F000..=0x1FBFF
+            // CJK の拡張漢字
+            | 0x20000..=0x3FFFD
+            | 0xF0000..=0x10FFFD
+    );
+
+    Some(!upright)
 }
