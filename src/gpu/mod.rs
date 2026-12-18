@@ -1,6 +1,7 @@
 // GpuContext：device / queue / サーフェス・ヒープ・フレーム境界（§6・§8・§9）
 // パイプライン・Compute のパスは段階 6 以降で足す
 
+pub(crate) mod color_target;
 mod external;
 mod features;
 pub(crate) mod frame;
@@ -24,6 +25,8 @@ use crate::slots::Slots;
 use crate::{color::Color, memory::ManagerId};
 use frame::FrameClock;
 use heap::Heap;
+pub use color_target::{ColorTargetDraw, ColorTargetId, MAX_COLOR_TARGET_SIZE};
+use color_target::ColorTargetEntry;
 pub use external::{ExternalFrame, ExternalImage};
 pub use mask::{MaskDraw, MaskTargetId};
 use mask::MaskEntry;
@@ -60,6 +63,13 @@ pub struct SurfaceDraw<'a> {
     pub masks: &'a [MaskDraw<'a>],
 }
 
+// 描き先。DrawManager* の描画のバッファは、DrawManager* × 描き先ごとに持つ
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum DrawTarget {
+    Surface(SurfaceId),
+    Color(ColorTargetId),
+}
+
 // SurfaceId の発行元を区別するための番号（ResourceManager と同じ考え方、§11 ID）
 static NEXT_GPU_CONTEXT_ID: AtomicU32 = AtomicU32::new(0);
 
@@ -72,6 +82,8 @@ pub struct GpuContext {
     surfaces: Slots<SurfaceState>,
     // マスク（§10 切り取り）
     masks: Slots<MaskEntry>,
+    // 画面の外の色の絵（§10 色の絵）
+    color_targets: Slots<ColorTargetEntry>,
     heap: Heap,
     renderer: Renderer,
     frame: FrameClock,
@@ -214,6 +226,7 @@ impl GpuContext {
             config,
             surfaces: Slots::new(id, 0),
             masks: Slots::new(id, 0),
+            color_targets: Slots::new(id, 0),
             heap,
             renderer,
             frame: FrameClock::new(),
@@ -270,6 +283,45 @@ impl GpuContext {
         self.masks.owns(mask.0) && self.masks.get(mask.0).is_some()
     }
 
+    // 画面の外の色の絵を作る（§10 色の絵）。中身は透明な黒で始まり、描かないフレームは前の中身を残す
+    // 描くものは end_frame_with_color_targets の ColorTargetDraw で渡し、Object2D::target で描き先に選び、Object2D::bind_texture で読む
+    // 幅・高さが 0、または MAX_COLOR_TARGET_SIZE（4096）かアダプターの上限を超えると panic
+    pub fn create_color_target(&mut self, width: u32, height: u32) -> ColorTargetId {
+        let max = MAX_COLOR_TARGET_SIZE.min(self.device.limits().max_texture_dimension_2d);
+
+        assert!(
+            (1..=max).contains(&width) && (1..=max).contains(&height),
+            "create_color_target の大きさは 1〜{max} にしてください（{width} × {height}）",
+        );
+
+        ColorTargetId(self.color_targets.insert(ColorTargetEntry::new(&self.device, width, height)))
+    }
+
+    // 以降、その ColorTargetId を end_frame_with_color_targets に渡すと panic。bind_texture で読んでいる物は透明な黒を読む（警告する）
+    // target() で選んでいる物は描かない
+    pub fn remove_color_target(&mut self, target: ColorTargetId) {
+        assert!(self.color_targets.owns(target.0), "別の GpuContext の ColorTargetId です");
+        self.color_targets.remove(target.0).expect("削除済みの ColorTargetId です");
+    }
+
+    pub fn is_color_target_valid(&self, target: ColorTargetId) -> bool {
+        self.color_targets.owns(target.0) && self.color_targets.get(target.0).is_some()
+    }
+
+    // 作った時の大きさ（画素）。別の GpuContext の・削除済みの ID は panic
+    pub fn color_target_size(&self, target: ColorTargetId) -> (u32, u32) {
+        assert!(self.color_targets.owns(target.0), "別の GpuContext の ColorTargetId です");
+        self.color_targets.get(target.0).expect("削除済みの ColorTargetId です").size
+    }
+
+    // テストで、色の絵を読み戻す
+    #[cfg(test)]
+    pub(crate) fn read_color_target(&self, target: ColorTargetId) -> Vec<[u8; 4]> {
+        let entry = self.color_targets.get(target.0).expect("削除済みの ColorTargetId です");
+
+        color_target::read_texture(&self.device, &self.queue, &entry.texture)
+    }
+
     // 大きさを記録するだけにし、次の begin_frame で反映する（§11 深度バッファのリサイズ時）
     pub fn resize(&mut self, surface: SurfaceId, width: u32, height: u32) {
         self.surface_mut(surface).resize(width, height);
@@ -317,6 +369,18 @@ impl GpuContext {
     pub fn end_frame(
         &mut self,
         resource_manager: &mut ResourceManager,
+        surfaces: &[SurfaceDraw<'_>],
+        draw_managers: &mut [&mut dyn DrawManager],
+    ) -> Result<(), LonasError> {
+        self.end_frame_with_color_targets(resource_manager, &[], surfaces, draw_managers)
+    }
+
+    // end_frame と同じ。サーフェスより先に、color_targets を渡した順に画面の外の色の絵へ描く（§10 色の絵）
+    // 先に描いた色の絵は、後の色の絵・サーフェスで bind_texture から読める（同じフレームの中）
+    pub fn end_frame_with_color_targets(
+        &mut self,
+        resource_manager: &mut ResourceManager,
+        color_targets: &[ColorTargetDraw<'_>],
         surfaces: &[SurfaceDraw<'_>],
         draw_managers: &mut [&mut dyn DrawManager],
     ) -> Result<(), LonasError> {
@@ -377,6 +441,33 @@ impl GpuContext {
             }
         }
 
+        // 色の絵（§10 色の絵）：別の GpuContext の・消した色の絵、同じ色の絵を 2 回、1 つの色の絵の views に同じ DrawManager* を 2 回は panic
+        let mut seen_colors = HashSet::new();
+
+        for draw in color_targets {
+            assert!(self.color_targets.owns(draw.target.0), "別の GpuContext の ColorTargetId です");
+            assert!(self.color_targets.get(draw.target.0).is_some(), "削除済みの ColorTargetId が end_frame_with_color_targets に渡されました");
+            assert!(seen_colors.insert(draw.target), "同じ色の絵が end_frame_with_color_targets に 2 回以上渡されました");
+
+            let mut in_target = HashSet::new();
+
+            for view in draw.views {
+                assert!(index_of.contains_key(&view.manager), "DrawView が指す DrawManager が end_frame の draw_managers に渡されていません");
+                assert!(in_target.insert(view.manager), "1 つの色の絵の views に、同じ DrawManager の DrawView が 2 つ以上あります");
+
+                // backdrop を使う物があれば、写しを用意する（§10 ここまで描いた物の写し）
+                let uses_backdrop = draw_managers[index_of[&view.manager]]
+                    .core_ref()
+                    .draw_commands
+                    .iter()
+                    .any(|command| command.effect.target == Some(draw.target) && command.effect.backdrop.is_some());
+
+                if uses_backdrop {
+                    self.color_targets.get_mut(draw.target.0).expect("上で確かめた").ensure_backdrop(&self.device);
+                }
+            }
+        }
+
         if let Err(error) = self.check_device() {
             self.abandon_frame(draw_managers);
             return Err(error);
@@ -421,6 +512,44 @@ impl GpuContext {
         let motion_format = self.config.taa.motion_vector_format;
         let mut prepared = Vec::new();
         let mut prepared_masks = Vec::new();
+        let effects = render::EffectContext { color_targets: &self.color_targets };
+
+        // 色の絵：大きさは色の絵のもの。アンチエイリアス・ずらし・マスクはない
+        let prepared_colors: Vec<Vec<_>> = color_targets
+            .iter()
+            .map(|draw| {
+                let (width, height) = self.color_targets.get(draw.target.0).expect("end_frame の最初に確かめた").size;
+                let viewport = Vector2f::new(width as f32, height as f32);
+                let target = TargetFormat { color: color_target::COLOR_TARGET_FORMAT, sample_count: 1, motion: None, mask: false };
+
+                draw.views
+                    .iter()
+                    .map(|view| {
+                        let manager = &mut draw_managers[index_of[&view.manager]];
+                        let cameras = manager.camera_frames(viewport, Vector2f::ZERO, view);
+                        let camera_slots: Vec<u32> =
+                            manager.core_ref().draw_commands.iter().map(|command| manager.camera_slot(command.settings.camera)).collect();
+
+                        self.renderer.prepare(
+                            &self.device,
+                            &self.queue,
+                            &mut encoder,
+                            &self.heap,
+                            resource_manager,
+                            manager.core(),
+                            DrawTarget::Color(draw.target),
+                            &cameras,
+                            &camera_slots,
+                            target,
+                            (width, height),
+                            render::ClipContext { masks: render::clip::MaskSource::ColorTarget, masks_view: None },
+                            &effects,
+                            frame,
+                        )
+                    })
+                    .collect()
+            })
+            .collect();
 
         for draw in surfaces {
             let surface = self.surfaces.get_mut(draw.surface.0).expect("end_frame の最初に確かめた");
@@ -459,12 +588,13 @@ impl GpuContext {
                     &self.heap,
                     resource_manager,
                     core,
-                    draw.surface,
+                    DrawTarget::Surface(draw.surface),
                     &cameras,
                     &camera_slots,
                     target,
                     target_size,
                     clip,
+                    &effects,
                     frame,
                 )
             };
@@ -495,7 +625,57 @@ impl GpuContext {
             prepared_masks.push(per_mask);
         }
 
-        // 6. 描画（渡されたサーフェスごと）→ アンチエイリアスの後処理
+        // 6. 描画：先に色の絵を渡された順に描く（§10 色の絵）
+        for (draw, per_target) in color_targets.iter().zip(&prepared_colors) {
+            let entry = self.color_targets.get(draw.target.0).expect("end_frame の最初に確かめた");
+            let mut load = match draw.clear_color {
+                Some(color) => wgpu::LoadOp::Clear(to_wgpu_color(color)),
+                None => wgpu::LoadOp::Load,
+            };
+            fn begin<'e>(encoder: &'e mut wgpu::CommandEncoder, view: &wgpu::TextureView, load: wgpu::LoadOp<wgpu::Color>) -> wgpu::RenderPass<'e> {
+                encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("Lonas color target"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load, store: wgpu::StoreOp::Store },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                })
+            }
+
+            for (view, prepared) in draw.views.iter().zip(per_target) {
+                let Some(prepared) = prepared else { continue };
+                let manager = draw_managers[index_of[&view.manager]].core();
+
+                // backdrop の物の前で描画のパスを区切り、ここまでの中身を写す（§10 ここまで描いた物の写し）
+                for (copy_before, batches) in render::Renderer::segments(prepared) {
+                    if copy_before {
+                        if matches!(load, wgpu::LoadOp::Clear(_)) {
+                            drop(begin(&mut encoder, &entry.view, load));
+                            load = wgpu::LoadOp::Load;
+                        }
+
+                        entry.copy_to_backdrop(&mut encoder);
+                    }
+
+                    let mut pass = begin(&mut encoder, &entry.view, load);
+                    load = wgpu::LoadOp::Load;
+                    self.renderer.draw_batches(&mut pass, &self.heap, manager, prepared, batches);
+                }
+            }
+
+            // 描く物がなくても消す
+            if matches!(load, wgpu::LoadOp::Clear(_)) {
+                drop(begin(&mut encoder, &entry.view, load));
+            }
+        }
+
+        // 渡されたサーフェスごと → アンチエイリアスの後処理
         let mut presented = Vec::new();
 
         for ((draw, per_surface), per_mask) in surfaces.iter().zip(&prepared).zip(&prepared_masks) {

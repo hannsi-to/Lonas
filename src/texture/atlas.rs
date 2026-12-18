@@ -205,7 +205,6 @@ impl Atlas {
         self.layers
     }
 
-    #[cfg(test)]
     pub(crate) fn placement(&self, slot: u32) -> Option<Placement> {
         self.placements.get(&slot).copied()
     }
@@ -214,6 +213,25 @@ impl Atlas {
     #[cfg(test)]
     pub(crate) fn source(&self, slot: u32) -> Option<&wgpu::Texture> {
         self.sources.get(&slot)
+    }
+
+    pub(crate) fn size(&self) -> u32 {
+        self.size
+    }
+
+    pub(crate) fn mip_level_count(&self) -> u32 {
+        self.mip_level_count
+    }
+
+    // 1 つのレイヤーだけの画像（bind_texture で読む、§10 何枚かのテクスチャ）。アトラスを作り直すと古くなるため、フレームごとに作る
+    pub(crate) fn layer_view(&self, layer: u32) -> wgpu::TextureView {
+        self.texture.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("Lonas atlas layer"),
+            dimension: Some(wgpu::TextureViewDimension::D2),
+            base_array_layer: layer,
+            array_layer_count: Some(1),
+            ..Default::default()
+        })
     }
 
     #[cfg(test)]

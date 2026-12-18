@@ -79,6 +79,10 @@ pub(crate) struct Batch {
     pub camera: u32,
     // 切り取りの四角（2D の clip_rect）。同じ四角どうしだけをまとめ、set_scissor_rect で切る（§10 切り取り）
     pub clip_rect: Option<crate::math::Rect>,
+    // bind_texture の結び方の番号（§10 何枚かのテクスチャ）。同じ結び方どうしだけをまとめる
+    pub texture_set: Option<u32>,
+    // 描く前に描き先の中身を写す（§10 ここまで描いた物の写し）。後ろの物は、まとめてよい
+    pub backdrop: bool,
     pub args_start: u32,
     pub args_count: u32,
 }
@@ -111,6 +115,9 @@ pub(crate) struct PlanInput<'a> {
     pub camera_slots: &'a [u32],
     // 描画コマンドごとの切り取りの表の番号（§10 切り取り）
     pub clip_indices: &'a [u32],
+    // 描画コマンドごとの結び方の番号と、写すか（§10 色の絵）
+    pub texture_sets: &'a [Option<u32>],
+    pub backdrops: &'a [bool],
 }
 
 impl FramePlan {
@@ -175,6 +182,8 @@ impl FramePlan {
             let key = input.keys[i].unwrap();
             let camera = input.camera_slots[i];
             let clip_rect = input.commands[i].clip.rect;
+            let texture_set = input.texture_sets[i];
+            let backdrop = input.backdrops[i];
             let mut object = object_of(i, bucket);
 
             object.order_base = plan.order_len;
@@ -183,8 +192,12 @@ impl FramePlan {
             plan.objects.push(object);
 
             match plan.batches.last_mut() {
-                Some(batch) if batch.key == key && batch.camera == camera && batch.clip_rect == clip_rect => batch.args_count += 1,
-                _ => plan.batches.push(Batch { key, camera, clip_rect, args_start: plan.args_len, args_count: 1 }),
+                Some(batch)
+                    if batch.key == key && batch.camera == camera && batch.clip_rect == clip_rect && batch.texture_set == texture_set && !backdrop =>
+                {
+                    batch.args_count += 1
+                }
+                _ => plan.batches.push(Batch { key, camera, clip_rect, texture_set, backdrop, args_start: plan.args_len, args_count: 1 }),
             }
 
             plan.args_len += 1;
@@ -222,6 +235,8 @@ impl FramePlan {
                     key: input.keys[first].unwrap(),
                     camera: input.camera_slots[first],
                     clip_rect: None,
+                    texture_set: None,
+                    backdrop: false,
                     args_start: plan.args_len,
                     args_count: item_count,
                 });
@@ -344,6 +359,8 @@ pub(crate) struct DrawResources {
     // 切り取り（§10 切り取り）：物ごとの表と、インスタンスごとの番号（order と同じ並び）
     pub clips: GrowBuffer,
     pub instance_clips: GrowBuffer,
+    // bind_texture の結び方ごとの表（§10 何枚かのテクスチャ）。256 バイトずつ
+    pub texture_info: GrowBuffer,
     pub(crate) last_camera_bytes: Vec<u8>,
     // テストで、そのフレームのまとまり（引数の先頭と数）を確かめる
     #[cfg(test)]
@@ -366,6 +383,7 @@ impl DrawResources {
             previous_cameras: GrowBuffer::new(device, "Lonas previous cameras", U::UNIFORM | U::COPY_DST),
             clips: GrowBuffer::new(device, "Lonas clips", U::STORAGE | U::COPY_DST),
             instance_clips: GrowBuffer::new(device, "Lonas instance clips", U::STORAGE),
+            texture_info: GrowBuffer::new(device, "Lonas texture info", U::UNIFORM | U::COPY_DST),
             last_camera_bytes: Vec::new(),
             #[cfg(test)]
             last_batches: Vec::new(),

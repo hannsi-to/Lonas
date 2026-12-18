@@ -48,6 +48,8 @@ pub(crate) enum MaskSource<'a> {
     Surface(&'a HashMap<MaskTargetId, u32>),
     // マスクに描くパス。マスクは使えない
     MaskPass,
+    // 画面の外の色の絵に描くパス。マスクは使えない（§10 色の絵）
+    ColorTarget,
 }
 
 // 描画コマンドごとの切り取りの表の番号と、表
@@ -66,12 +68,13 @@ pub(crate) fn build_clips(
         let mask = clip.mask.and_then(|(id, invert)| {
             let layer = match masks {
                 MaskSource::Surface(layers) => layers.get(&id).copied(),
-                MaskSource::MaskPass => None,
+                MaskSource::MaskPass | MaskSource::ColorTarget => None,
             };
 
             if layer.is_none() && warned.insert((command.object, "mask")) {
                 match masks {
                     MaskSource::MaskPass => log::warn!("マスクに描く Object の mask() は使いません"),
+                    MaskSource::ColorTarget => log::warn!("色の絵に描く Object の mask() は使いません"),
                     MaskSource::Surface(_) => log::warn!("mask() のマスクが、描くサーフェスのものでないか、消されています。マスクなしで描きます"),
                 }
             }

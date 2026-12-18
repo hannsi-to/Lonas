@@ -7,16 +7,19 @@ pub(crate) mod stroke;
 #[cfg(test)]
 mod tests;
 pub(crate) mod paint_type;
+pub(crate) mod texture_binding;
 
 pub use instance_slots::{InstanceId, ObjectId};
 pub use paint_type::{Dash, JointType, PaintType};
+pub use texture_binding::{AddressMode, MAX_TEXTURE_BINDINGS, TextureBinding, TextureSource};
 
 use crate::config::{Blend, CullMode};
 use crate::draw::{CameraId, DrawManager2D, DrawManager3D};
 use crate::gpu::GpuContext;
 use crate::instance::{Instance2D, Instance3D};
 use crate::draw::ClipSettings;
-use crate::gpu::MaskTargetId;
+use crate::gpu::{ColorTargetId, MaskTargetId};
+use texture_binding::EffectSettings;
 use crate::math::{Rect, RoundedRect, Vector2f, Vector3f};
 use crate::memory::MemoryUpdateType;
 use crate::resource::{ShaderId, TextureId};
@@ -44,7 +47,13 @@ macro_rules! object_common {
 
                 // 別の DrawManager* の CameraId・削除済みの CameraId は panic（§5・§11）
                 draw_manager.cameras.check(camera);
-                let context = EndContext { camera, layer: self.layer_setting(), bounds: self.bounds_setting(), clip: self.clip_setting() };
+                let context = EndContext {
+                    camera,
+                    layer: self.layer_setting(),
+                    bounds: self.bounds_setting(),
+                    clip: self.clip_setting(),
+                    effect: self.effect_setting(),
+                };
                 self.core.end(&mut draw_manager.core, context);
                 self
             }
@@ -232,6 +241,7 @@ pub struct Object2D {
     layer: Option<i32>,
     bounding_circle: Option<(Vector2f, f32)>,
     clip: ClipSettings,
+    effect: EffectSettings,
 }
 
 // clip_rounded に渡せる数（§10 切り取り）
@@ -248,7 +258,7 @@ object_common!(Object3D, Instance3D, DrawManager3D);
 impl Object2D {
     // フレーム番号と Object の識別子を受け取る（§2 begin / end の対応）
     pub fn new(gpu: &GpuContext) -> Self {
-        Self { core: ObjectCore::new(gpu, Winding::CounterClockwiseXy), layer: None, bounding_circle: None, clip: ClipSettings::default() }
+        Self { core: ObjectCore::new(gpu, Winding::CounterClockwiseXy), layer: None, bounding_circle: None, clip: ClipSettings::default(), effect: EffectSettings::default() }
     }
 
     // ---- 切り取り（§10 切り取り）。どれも次の end から効き、すべての中に入った所だけを描く ----
@@ -316,6 +326,67 @@ impl Object2D {
         self.clip
     }
 
+    // ---- 画面の外の色の絵・何枚かのテクスチャ（§10 色の絵）。どれも次の end から効く ----
+
+    // 描き先。None（既定）はサーフェス（SurfaceDraw の views）。Some なら、その色の絵の ColorTargetDraw の views でだけ描く
+    // その色の絵を end_frame_with_color_targets で描かないフレームは、どこにも描かない
+    pub fn target(&mut self, target: Option<ColorTargetId>) -> &mut Self {
+        if self.effect.target == target {
+            self.core.warn_redundant("target");
+        }
+
+        self.effect.target = target;
+        self
+    }
+
+    // slot（0〜7）番にテクスチャを結ぶ。None で外す。シェーダーは lonas::wgsl::textures の lonas_sample(slot, uv) で読む
+    // 結んだ物は、結び方が同じ物どうしだけを 1 回の DrawCall にまとめる。texture() とは別で、どちらも使える
+    // 描いている色の絵・消した色の絵を結んだ所は、透明な黒を読む（Object ごとに 1 回警告する）。解除した TextureId は texture() と同じく end_frame で panic
+    pub fn bind_texture(&mut self, slot: usize, binding: Option<TextureBinding>) -> &mut Self {
+        assert!(slot < MAX_TEXTURE_BINDINGS, "bind_texture の slot は 0〜{} にしてください（{slot}）", MAX_TEXTURE_BINDINGS - 1);
+
+        if self.effect.textures[slot] == binding {
+            self.core.warn_redundant("bind_texture");
+        }
+
+        self.effect.textures[slot] = binding;
+        self
+    }
+
+    // この Object を描く直前の、描き先の中身（ここまでに描いた物）の写しを slot（0〜7）番に結ぶ。None で外す
+    // bind_texture の同じ番号より先に使う。端は伸ばし、線形に補間する。描き先が色の絵の時だけ効く（サーフェスでは透明な黒を読み、警告する）
+    // 写すたびに描画のパスを区切るため、使う物ごとに 1 回の DrawCall になる
+    pub fn backdrop(&mut self, slot: Option<usize>) -> &mut Self {
+        if let Some(slot) = slot {
+            assert!(slot < MAX_TEXTURE_BINDINGS, "backdrop の slot は 0〜{} にしてください（{slot}）", MAX_TEXTURE_BINDINGS - 1);
+        }
+
+        let slot = slot.map(|slot| slot as u8);
+
+        if self.effect.backdrop == slot {
+            self.core.warn_redundant("backdrop");
+        }
+
+        self.effect.backdrop = slot;
+        self
+    }
+
+    pub fn get_target(&self) -> Option<ColorTargetId> {
+        self.effect.target
+    }
+
+    pub fn get_bound_texture(&self, slot: usize) -> Option<TextureBinding> {
+        self.effect.textures.get(slot).copied().flatten()
+    }
+
+    pub fn get_backdrop(&self) -> Option<usize> {
+        self.effect.backdrop.map(usize::from)
+    }
+
+    fn effect_setting(&self) -> EffectSettings {
+        self.effect
+    }
+
     // 2D のみ。未指定なら LonasConfig::layer_when_unset（§10 描画順）
     pub fn layer(&mut self, layer: i32) -> &mut Self {
         if self.layer == Some(layer) {
@@ -373,6 +444,10 @@ impl Object3D {
 
     fn clip_setting(&self) -> ClipSettings {
         ClipSettings::default()
+    }
+
+    fn effect_setting(&self) -> EffectSettings {
+        EffectSettings::default()
     }
 
     fn bounds_setting(&self) -> Option<[f32; 4]> {

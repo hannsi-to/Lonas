@@ -7,7 +7,7 @@ use crate::draw::Dimension;
 use crate::resource::ShaderId;
 use crate::resource::shader::{BindingKind, ShaderReflection};
 use crate::vertex::VertexLayout;
-use crate::wgsl::{CAMERA_SIZE, CLIP_SIZE, GLYPH_RECT_SIZE, INSTANCE_2D_SIZE, INSTANCE_3D_SIZE, TEXTURE_RECT_SIZE};
+use crate::wgsl::{CAMERA_SIZE, CLIP_SIZE, GLYPH_RECT_SIZE, INSTANCE_2D_SIZE, INSTANCE_3D_SIZE, TEXTURE_INFO_SIZE, TEXTURE_RECT_SIZE};
 
 pub(crate) const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
@@ -130,6 +130,7 @@ fn check_reflection(reflection: &ShaderReflection, bindings: &BindingConfig, dim
 
     check_struct("camera", bindings.camera, CAMERA_SIZE);
     check_struct("previous_camera", bindings.previous_camera, CAMERA_SIZE);
+    check_struct("texture_info", bindings.texture_slot(16), TEXTURE_INFO_SIZE);
     check_array("instances", bindings.instances, instance_size);
     check_array("previous_instances", bindings.previous_instances, instance_size);
     check_array("instance_order", bindings.instance_order, 4);
@@ -275,7 +276,7 @@ pub(crate) fn bind_group_layouts(device: &wgpu::Device, bindings: &BindingConfig
         view_dimension: wgpu::TextureViewDimension::D2Array,
         multisampled: false,
     };
-    let entries = [
+    let mut entries = vec![
         (bindings.camera, camera),
         (bindings.instances, storage),
         (bindings.instance_order, storage),
@@ -300,6 +301,28 @@ pub(crate) fn bind_group_layouts(device: &wgpu::Device, bindings: &BindingConfig
         (bindings.instance_clips, storage),
         (bindings.masks, glyph_texture),
     ];
+
+    // bind_texture の 8 枚・サンプラー 8 つ・表（§10 何枚かのテクスチャ）
+    for i in 0..8 {
+        entries.push((
+            bindings.texture_slot(i),
+            wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+        ));
+        entries.push((bindings.texture_slot(8 + i), wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering)));
+    }
+
+    entries.push((
+        bindings.texture_slot(16),
+        wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: false,
+            min_binding_size: wgpu::BufferSize::new(TEXTURE_INFO_SIZE as u64),
+        },
+    ));
 
     (0..=bindings.max_group())
         .map(|group| {

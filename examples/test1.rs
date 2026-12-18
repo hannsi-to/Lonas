@@ -261,6 +261,7 @@ impl TestApplication {
                 clips: BindingSlot { group: 0, binding: 3 },
                 instance_clips: BindingSlot { group: 0, binding: 4 },
                 masks: BindingSlot { group: 1, binding: 7 },
+                textures: BindingSlot { group: 2, binding: 1 },
             },
             coordinate_system: CoordinateSystemConfig {
                 origin_2d: Origin2D::TopLeft,
