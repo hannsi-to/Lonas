@@ -1573,6 +1573,70 @@ fn lonas_clip_coverage(position: vec4<f32>, clip: u32) -> f32 // position は @b
 - `release` はそのフレームで描かず、GPU の領域を GC に回す（drop と同じ）。物の値（頂点・切り取りなど）はそのまま持つ
 - 外さずに別の `DrawManager*` を `begin` に渡すのは、前と同じく panic
 
+### 色の絵（画面の外に描く）
+
+（Aevon の 04d の 16〜19。Wallpaper Engine の効果のパス）画面の外の色の絵に描き、同じフレームの後のパスでテクスチャとして読む。1 つの描く物に 0〜7 番のテクスチャを結べる。
+
+```rust
+impl GpuContext {
+    pub fn create_color_target(&mut self, width: u32, height: u32) -> ColorTargetId; // 1〜4096（MAX_COLOR_TARGET_SIZE）。外れたら panic
+    pub fn remove_color_target(&mut self, target: ColorTargetId);
+    pub fn is_color_target_valid(&self, target: ColorTargetId) -> bool;
+    pub fn color_target_size(&self, target: ColorTargetId) -> (u32, u32);
+    // end_frame と同じ。サーフェスより先に、color_targets を渡した順に描く
+    pub fn end_frame_with_color_targets(
+        &mut self,
+        resource_manager: &mut ResourceManager,
+        color_targets: &[ColorTargetDraw<'_>],
+        surfaces: &[SurfaceDraw<'_>],
+        draw_managers: &mut [&mut dyn DrawManager],
+    ) -> Result<(), LonasError>;
+}
+
+pub struct ColorTargetDraw<'a> {
+    pub target: ColorTargetId,
+    pub clear_color: Option<Color>, // None なら前の中身を残す
+    pub views: &'a [DrawView],
+}
+
+impl Object2D {
+    pub fn target(&mut self, target: Option<ColorTargetId>) -> &mut Self;             // 描き先。None（既定）はサーフェス
+    pub fn bind_texture(&mut self, slot: usize, binding: Option<TextureBinding>) -> &mut Self; // 0〜7 番
+    pub fn backdrop(&mut self, slot: Option<usize>) -> &mut Self;                     // 描く直前の描き先の写しを結ぶ
+}
+
+pub struct TextureBinding { pub source: TextureSource, pub address_u: AddressMode, pub address_v: AddressMode, pub filter: FilterMode }
+pub enum TextureSource { Atlas(TextureId), ColorTarget(ColorTargetId) }
+pub enum AddressMode { ClampToEdge, Repeat, MirrorRepeat }
+```
+
+- **決定：`end_frame` はそのまま残し、色の絵を描く時は `end_frame_with_color_targets` を呼ぶ。**`SurfaceDraw` に項目を足すと、使う側の書き方がすべて変わるため。色の絵はサーフェスに属さない
+- **描く順：**`color_targets` を渡した順（パス 1 → パス 2 → …）、その後に `surfaces`。前に描いた色の絵は、後の色の絵・サーフェスで読める。描かない色の絵は前の中身を残す（作った時は透明な黒）
+- **描く物の選び方：**`ColorTargetDraw::views` の `DrawManager*` の物のうち、`target(Some(その色の絵))` の物だけを描く。サーフェス・マスクの `views` は `target(None)` の物だけを描く。1 つの `DrawManager2D` の物を、パスごとに描き分けられる
+  - 描く物の順は §10 描画順（`layer`、同じ `layer` は `end` の順）。カメラの大きさは色の絵の大きさ
+  - 色の絵はアンチエイリアスなし（1 サンプル）、深度なし、マスクなし（`mask()` は使わず警告）。形式は `Rgba8UnormSrgb`（サーフェス・アトラスと同じく線形の値を書き、読むと線形に戻る）
+  - 誤用（panic、`end_frame_with_color_targets` の始め）：別の `GpuContext` の・消した `ColorTargetId`、同じ色の絵を 2 回、1 つの色の絵の `views` に同じ `DrawManager*` を 2 回
+  - 却下案：1 つのフレームで同じ色の絵を何度も描く（物の `target` で描き分けるため、2 回目にも同じ物が描かれる）。使い回したい時は、別の色の絵を作る
+- **何枚かのテクスチャ：**`bind_texture` で 0〜7 番に結ぶ。`texture()`（1 枚・`texture_rects`）はそのまま使え、別の物
+  - **決定：アトラスの絵は、そのレイヤーだけの `texture_2d` として結び、端の扱い（伸ばす・繰り返す・折り返す）はシェーダー（`lonas_sample`）で行う。**範囲の外へ出ないよう、端の画素の中心で止める。そのため UV を大きくずらしても隣の絵は見えない（余白が 0 でも）。微分は元の UV から取るため、繰り返しの継ぎ目でミップマップの段がずれない
+    - 線形の補間で繰り返す時、継ぎ目の半画素は端の色（反対側の端と混ざらない）
+  - 色の絵は、そのままの `texture_2d` として結び、端の扱いはサンプラーで行う
+  - 結び方が同じ物どうしだけを 1 回の DrawCall にまとめる。結び方ごとにバインドグループを作る
+  - 描いている色の絵・消した色の絵を結んだ所は透明な黒を読む（物ごとに 1 回警告）。解除した `TextureId` は `texture()` と同じく panic
+- **ここまで描いた物の写し：**`backdrop(Some(i))` の物は、描く直前の描き先の中身を写した絵を i 番で読む（`bind_texture` の i 番より先）。Lonas はその物の前で描画のパスを区切り、`copy_texture_to_texture` で写す。写す物ごとに 1 回の DrawCall になる
+  - **決定：写せるのは色の絵だけ。**サーフェスの描き先は MSAA・FXAA・TAA で形が違い、画面の絵はコピーの元にできないことがあるため。サーフェスでは透明な黒を読み、警告する。後ろを読む効果は、場面を色の絵に描いてからサーフェスへ写す
+  - 写しの絵は色の絵ごとに 1 枚（初めて要る時に作る）
+- バインディング：`BindingConfig::textures` から続けて 17 個（+0〜7：`texture_2d<f32>`、+8〜15：`sampler`、+16：`var<uniform>` の `array<LonasTextureInfo, 8>`、256 バイト）。宣言と関数は `lonas::wgsl::textures(&bindings)` が作る
+
+```wgsl
+fn lonas_sample(i: u32, uv: vec2<f32>) -> vec4<f32>                           // textureSample と同じく一様な流れで
+fn lonas_sample_level(i: u32, uv: vec2<f32>, level: f32) -> vec4<f32>
+fn lonas_sample_grad(i: u32, uv: vec2<f32>, ddx: vec2<f32>, ddy: vec2<f32>) -> vec4<f32>
+fn lonas_texture_size(i: u32) -> vec2<f32>                                    // 画素。結んでいなければ 0
+```
+
+- 試し：`src/render/effect_tests.rs`。横と縦の 2 パスのぼかしを色の絵 2 枚で描き、同じフレームのサーフェスで読む。余白 0 のアトラスで UV を −7〜10 にずらしても、隣の絵が見えない（3 つの読み方 × 線形・最近傍）。写しを続けて 2 回取る
+
 ---
 
 ## 11. 型・リソース・環境の詳細
@@ -1859,7 +1923,7 @@ impl Object2D { // Object3D も同じ
 ```
 
 - 同値の扱いは `shader()` などと同じ（§11 同値の設定の扱い）
-- 将来、法線マップなどで複数が必要になった場合は、スロットを持つ形に拡張する
+- 複数が要る時は `Object2D::bind_texture` で 0〜7 番に結ぶ（§10 色の絵）
 
 #### UV の変換
 
@@ -2047,6 +2111,7 @@ pub struct BindingConfig {
     pub clips: BindingSlot,              // 切り取りの表（§10 切り取り）
     pub instance_clips: BindingSlot,     // インスタンスごとの切り取りの番号（instance_order と同じ並び）
     pub masks: BindingSlot,              // マスクのテクスチャ配列（texture_2d_array<f32>）
+    pub textures: BindingSlot,           // bind_texture の 8 枚から続けて 17 個（§10 色の絵）
 }
 ```
 

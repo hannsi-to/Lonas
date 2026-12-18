@@ -72,6 +72,8 @@ pub(crate) struct EndContext {
     pub bounds: Option<[f32; 4]>,
     // 2D のみ（§10 切り取り）
     pub clip: ClipSettings,
+    // 2D のみ（§10 色の絵）
+    pub effect: crate::object::texture_binding::EffectSettings,
 }
 
 pub(crate) struct ObjectCore<I> {
@@ -420,6 +422,7 @@ impl<I: InstanceData> ObjectCore<I> {
             },
             bounds: context.bounds.unwrap_or(self.auto_bounds),
             clip: context.clip,
+            effect: context.effect,
         });
     }
 

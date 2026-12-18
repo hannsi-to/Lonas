@@ -50,6 +50,8 @@ pub(crate) const TEXTURE_RECT_SIZE: u32 = 32;
 pub(crate) const GLYPH_RECT_SIZE: u32 = 32;
 // LonasClip の大きさ（§10 切り取り）
 pub(crate) const CLIP_SIZE: u32 = 176;
+// array<LonasTextureInfo, 8> の大きさ（§10 何枚かのテクスチャ）
+pub(crate) const TEXTURE_INFO_SIZE: u32 = 256;
 
 // 切り取りの struct の定義（§10 切り取り）。clip() が先頭に付ける
 const CLIP_STRUCTS: &str = r#"
@@ -137,6 +139,109 @@ fn lonas_clip_coverage(position: vec4<f32>, clip_index: u32) -> f32 {{
 ",
         clips.group, clips.binding, instance_clips.group, instance_clips.binding, masks.group, masks.binding,
     )
+}
+
+// Object2D::bind_texture で結んだテクスチャ（§10 何枚かのテクスチャ）の宣言と関数。STRUCTS と同じく、自分の WGSL の先頭につなげる
+// BindingConfig::textures から続けて 17 個の番号を使う。宣言する名前は lonas_texture_0〜7・lonas_sampler_0〜7・lonas_textures
+//
+// lonas_sample(i, uv)：i 番（0〜7）の絵を uv（0〜1、左上が原点）で読む。0〜1 の外は bind_texture の AddressMode で読む。
+//   アトラスの絵でも隣の絵は見えない。結んでいない番号は透明な黒。textureSample と同じく、フラグメントシェーダーの一様な流れで呼ぶ
+// lonas_sample_level(i, uv, level)：ミップマップの段を決めて読む（頂点シェーダー・一様でない流れでも呼べる）
+// lonas_sample_grad(i, uv, ddx, ddy)：uv の微分を渡して読む（一様でない流れでも呼べる）
+// lonas_texture_size(i)：i 番の絵の大きさ（画素）。結んでいなければ 0
+//
+// let src = format!("{}{}{}", lonas::wgsl::STRUCTS, lonas::wgsl::textures(&config.bindings), MY_WGSL);
+pub fn textures(bindings: &crate::config::BindingConfig) -> String {
+    let group = bindings.textures.group;
+    let base = bindings.textures.binding;
+    let mut out = String::from(
+        r#"
+struct LonasTextureInfo {
+    // 絵の範囲の UV（xy = 左上、zw = 大きさ）。色の絵は (0, 0, 1, 1)
+    rect: vec4<f32>,
+    // 絵の大きさ（画素）
+    size: vec2<f32>,
+    // 0〜1 ビット：横の読み方、2〜3 ビット：縦の読み方（0 = 伸ばす、1 = 繰り返す、2 = 折り返す）。4 ビット：アトラスの絵（シェーダーで範囲に直す）
+    flags: u32,
+    _pad: u32,
+}
+"#,
+    );
+
+    for i in 0..8 {
+        out.push_str(&format!("@group({group}) @binding({}) var lonas_texture_{i}: texture_2d<f32>;\n", base + i));
+    }
+    for i in 0..8 {
+        out.push_str(&format!("@group({group}) @binding({}) var lonas_sampler_{i}: sampler;\n", base + 8 + i));
+    }
+    out.push_str(&format!("@group({group}) @binding({}) var<uniform> lonas_textures: array<LonasTextureInfo, 8>;\n", base + 16));
+    out.push_str(
+        r#"
+fn lonas_wrap(x: f32, mode: u32) -> f32 {
+    if (mode == 1u) {
+        return fract(x);
+    }
+    if (mode == 2u) {
+        let t = fract(x * 0.5) * 2.0;
+        return 1.0 - abs(1.0 - t);
+    }
+    return x;
+}
+
+// アトラスの絵は、読み方をここで行い、端の画素の中心より外を読まないようにして範囲へ直す
+fn lonas_texture_uv(i: u32, uv: vec2<f32>) -> vec2<f32> {
+    let info = lonas_textures[i];
+    if ((info.flags & 16u) == 0u) {
+        return uv;
+    }
+    let wrapped = vec2(lonas_wrap(uv.x, info.flags & 3u), lonas_wrap(uv.y, (info.flags >> 2u) & 3u));
+    let half_texel = 0.5 / max(info.size, vec2(1.0));
+    return info.rect.xy + clamp(wrapped, half_texel, vec2(1.0) - half_texel) * info.rect.zw;
+}
+
+fn lonas_sample_grad(i: u32, uv: vec2<f32>, ddx: vec2<f32>, ddy: vec2<f32>) -> vec4<f32> {
+    let p = lonas_texture_uv(i, uv);
+    let scale = lonas_textures[i].rect.zw;
+    let gx = ddx * scale;
+    let gy = ddy * scale;
+    switch i {
+        case 0u: { return textureSampleGrad(lonas_texture_0, lonas_sampler_0, p, gx, gy); }
+        case 1u: { return textureSampleGrad(lonas_texture_1, lonas_sampler_1, p, gx, gy); }
+        case 2u: { return textureSampleGrad(lonas_texture_2, lonas_sampler_2, p, gx, gy); }
+        case 3u: { return textureSampleGrad(lonas_texture_3, lonas_sampler_3, p, gx, gy); }
+        case 4u: { return textureSampleGrad(lonas_texture_4, lonas_sampler_4, p, gx, gy); }
+        case 5u: { return textureSampleGrad(lonas_texture_5, lonas_sampler_5, p, gx, gy); }
+        case 6u: { return textureSampleGrad(lonas_texture_6, lonas_sampler_6, p, gx, gy); }
+        case 7u: { return textureSampleGrad(lonas_texture_7, lonas_sampler_7, p, gx, gy); }
+        default: { return vec4(0.0); }
+    }
+}
+
+fn lonas_sample_level(i: u32, uv: vec2<f32>, level: f32) -> vec4<f32> {
+    let p = lonas_texture_uv(i, uv);
+    switch i {
+        case 0u: { return textureSampleLevel(lonas_texture_0, lonas_sampler_0, p, level); }
+        case 1u: { return textureSampleLevel(lonas_texture_1, lonas_sampler_1, p, level); }
+        case 2u: { return textureSampleLevel(lonas_texture_2, lonas_sampler_2, p, level); }
+        case 3u: { return textureSampleLevel(lonas_texture_3, lonas_sampler_3, p, level); }
+        case 4u: { return textureSampleLevel(lonas_texture_4, lonas_sampler_4, p, level); }
+        case 5u: { return textureSampleLevel(lonas_texture_5, lonas_sampler_5, p, level); }
+        case 6u: { return textureSampleLevel(lonas_texture_6, lonas_sampler_6, p, level); }
+        case 7u: { return textureSampleLevel(lonas_texture_7, lonas_sampler_7, p, level); }
+        default: { return vec4(0.0); }
+    }
+}
+
+fn lonas_sample(i: u32, uv: vec2<f32>) -> vec4<f32> {
+    return lonas_sample_grad(i, uv, dpdx(uv), dpdy(uv));
+}
+
+fn lonas_texture_size(i: u32) -> vec2<f32> {
+    return lonas_textures[i].size;
+}
+"#,
+    );
+    out
 }
 
 // グリフのアトラスを読む関数（§13 シェーダー）。STRUCTS と同じく、自分の WGSL の先頭につなげる

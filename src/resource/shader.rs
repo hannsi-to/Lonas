@@ -9,7 +9,7 @@ use naga::{AddressSpace, ArraySize, Binding, Handle, ImageClass, ImageDimension,
 use crate::config::BindingConfig;
 use crate::error::LonasError;
 use crate::vertex::VertexLayout;
-use crate::wgsl::{CAMERA_SIZE, CLIP_SIZE, Dimension, GLYPH_RECT_SIZE, INSTANCE_2D_SIZE, INSTANCE_3D_SIZE, TEXTURE_RECT_SIZE};
+use crate::wgsl::{CAMERA_SIZE, CLIP_SIZE, Dimension, GLYPH_RECT_SIZE, INSTANCE_2D_SIZE, INSTANCE_3D_SIZE, TEXTURE_INFO_SIZE, TEXTURE_RECT_SIZE};
 
 // シェーダーの中のバインディングの種類
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -18,6 +18,8 @@ pub(crate) enum BindingKind {
     Storage { read_only: bool },
     // texture_2d_array<f32>（マルチサンプルでない）。アトラスの形（§11 TextureAtlas）
     Texture2dArray,
+    // texture_2d<f32>（マルチサンプルでない）。bind_texture で結ぶ絵（§10 何枚かのテクスチャ）
+    Texture2d,
     // 比較をしない sampler
     Sampler,
     // そのほかのテクスチャ・サンプラーなど
@@ -120,6 +122,14 @@ fn reflect(module: &naga::Module, info: &ModuleInfo) -> Result<ShaderReflection,
                     class: ImageClass::Sampled { kind: ScalarKind::Float, multi: false },
                 },
             ) => BindingKind::Texture2dArray,
+            (
+                _,
+                TypeInner::Image {
+                    dim: ImageDimension::D2,
+                    arrayed: false,
+                    class: ImageClass::Sampled { kind: ScalarKind::Float, multi: false },
+                },
+            ) => BindingKind::Texture2d,
             (_, TypeInner::Sampler { comparison: false }) => BindingKind::Sampler,
             _ => BindingKind::Handle,
         };
@@ -427,7 +437,12 @@ pub(crate) fn check_conventions(shader: &CheckedShader, bindings: &BindingConfig
             "clips" => (read_only_array(&[CLIP_SIZE]), format!("要素が {CLIP_SIZE} バイト（LonasClip）の var<storage, read> の配列（lonas::wgsl::clip を使う）")),
             "instance_clips" => (read_only_array(&[4]), "var<storage, read> の array<u32>（lonas::wgsl::clip を使う）".to_owned()),
             "atlas_texture" | "glyph_atlas_r8" | "glyph_atlas_rgba" | "masks" => (info.kind == BindingKind::Texture2dArray, "texture_2d_array<f32>".to_owned()),
-            "atlas_sampler" | "glyph_sampler" => (info.kind == BindingKind::Sampler, "sampler".to_owned()),
+            "atlas_sampler" | "glyph_sampler" | "texture_samplers" => (info.kind == BindingKind::Sampler, "sampler".to_owned()),
+            "textures" => (info.kind == BindingKind::Texture2d, "texture_2d<f32>（lonas::wgsl::textures を使う）".to_owned()),
+            "texture_info" => (
+                info.kind == BindingKind::Uniform && info.size == TEXTURE_INFO_SIZE,
+                format!("var<uniform> の {TEXTURE_INFO_SIZE} バイトの array<LonasTextureInfo, 8>（lonas::wgsl::textures を使う）"),
+            ),
             _ => unreachable!("BindingConfig の場所 {name} の検査がありません"),
         };
 

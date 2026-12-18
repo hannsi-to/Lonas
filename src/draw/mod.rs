@@ -18,7 +18,7 @@ use view::{Crop, ViewCamera};
 
 use crate::config::{Blend, CoordinateSystemConfig, CullMode};
 use crate::math::{Matrix4f, Vector2f, Vector3f};
-use crate::gpu::{GpuContext, SurfaceId, sealed};
+use crate::gpu::{GpuContext, sealed};
 use crate::memory::{GpuAllocation, ManagerId, MemoryUpdateType};
 use crate::object::instance_slots::ObjectId;
 use crate::resource::{ShaderId, TextureId};
@@ -107,6 +107,8 @@ pub(crate) struct DrawCommand {
     pub bounds: [f32; 4],
     // 2D のみ
     pub clip: ClipSettings,
+    // 2D のみ（§10 色の絵）
+    pub effect: crate::object::texture_binding::EffectSettings,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -143,7 +145,7 @@ pub struct DrawManagerCore {
     pub(crate) culling: bool,
     // GPU に送るためのバッファ（render が作り、使い回す）。カメラと視界の判定の結果はサーフェスごとに違うため、
     // サーフェスごとに持つ（§11 同じ DrawManager* を複数のサーフェスに描く）。値は最後に使ったフレーム
-    pub(crate) resources: HashMap<SurfaceId, (crate::render::frame::DrawResources, u64)>,
+    pub(crate) resources: HashMap<crate::gpu::DrawTarget, (crate::render::frame::DrawResources, u64)>,
     pub(crate) layout: VertexLayout,
     pub(crate) defaults: ObjectDefaults,
     pub(crate) staging: StagingBelt,
@@ -291,7 +293,7 @@ impl DrawManagerCore {
     }
 
     // そのサーフェスに描くためのバッファ。なければ作る
-    pub(crate) fn surface_resources(&mut self, device: &wgpu::Device, surface: SurfaceId, frame: u64) -> &mut crate::render::frame::DrawResources {
+    pub(crate) fn surface_resources(&mut self, device: &wgpu::Device, surface: crate::gpu::DrawTarget, frame: u64) -> &mut crate::render::frame::DrawResources {
         let entry = self.resources.entry(surface).or_insert_with(|| (crate::render::frame::DrawResources::new(device), frame));
         entry.1 = frame;
         &mut entry.0

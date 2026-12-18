@@ -1067,7 +1067,7 @@ fn crop_splits_one_view_across_surfaces_2d() {
     assert_color(pixel(&pixels[0], 40, 8), [0, 0, 0], "左半分の右側は空");
     // 切り取った後の行列で視界を判定するため、範囲の外の正方形は省かれる
     for (surface, _) in &views {
-        let resources = &manager.core.resources[surface].0;
+        let resources = &manager.core.resources[&crate::gpu::DrawTarget::Surface(*surface)].0;
         let count: u32 = resources.last_batches.iter().map(|&(_, n)| n).sum();
         assert_eq!(count, 1, "引数は Object ごとに 1 つ");
     }

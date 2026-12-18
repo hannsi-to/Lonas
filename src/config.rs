@@ -108,11 +108,18 @@ pub struct BindingConfig {
     pub instance_clips: BindingSlot,
     // マスク（texture_2d_array<f32>。サーフェスと同じ大きさで、アルファが濃さ）
     pub masks: BindingSlot,
+    // Object2D::bind_texture で結ぶテクスチャ（§10 何枚かのテクスチャ）。lonas::wgsl::textures が宣言する
+    // この番号から続けて 17 個を使う：binding + 0〜7 は texture_2d<f32>、+ 8〜15 は sampler、+ 16 は var<uniform> の表
+    pub textures: BindingSlot,
 }
 
+
 impl BindingConfig {
-    pub(crate) fn slots(&self) -> [(&'static str, BindingSlot); 16] {
-        [
+    // 1 つの場所に 1 つの名前。textures は続けて使う 17 個に分ける
+    pub(crate) fn slots(&self) -> Vec<(&'static str, BindingSlot)> {
+        let textures = self.textures;
+        let texture_slot = |offset: u32| BindingSlot { group: textures.group, binding: textures.binding + offset };
+        let mut slots = vec![
             ("camera", self.camera),
             ("instances", self.instances),
             ("instance_order", self.instance_order),
@@ -129,7 +136,17 @@ impl BindingConfig {
             ("clips", self.clips),
             ("instance_clips", self.instance_clips),
             ("masks", self.masks),
-        ]
+        ];
+
+        slots.extend((0..8).map(|i| ("textures", texture_slot(i))));
+        slots.extend((8..16).map(|i| ("texture_samplers", texture_slot(i))));
+        slots.push(("texture_info", texture_slot(16)));
+        slots
+    }
+
+    // bind_texture の i 番のテクスチャ・サンプラーと表の場所
+    pub(crate) fn texture_slot(&self, offset: u32) -> BindingSlot {
+        BindingSlot { group: self.textures.group, binding: self.textures.binding + offset }
     }
 
     pub(crate) fn max_group(&self) -> u32 {
@@ -361,6 +378,7 @@ pub(crate) mod tests {
                 clips: BindingSlot { group: 0, binding: 3 },
                 instance_clips: BindingSlot { group: 0, binding: 4 },
                 masks: BindingSlot { group: 1, binding: 7 },
+                textures: BindingSlot { group: 2, binding: 1 },
             },
             coordinate_system: CoordinateSystemConfig {
                 origin_2d: Origin2D::TopLeft,
