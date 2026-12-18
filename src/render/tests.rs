@@ -72,7 +72,13 @@ fn resource_config() -> ResourceConfig {
 }
 
 fn scene(shader: &str) -> Option<Scene> {
-    let mut gpu = match GpuContext::new_headless(test_config()) {
+    scene_with(shader, test_config())
+}
+
+// texture_atlas を変えた Scene。ResourceConfig にも同じ値を渡す
+fn scene_with(shader: &str, config: crate::config::LonasConfig) -> Option<Scene> {
+    let texture_atlas = config.texture_atlas;
+    let mut gpu = match GpuContext::new_headless(config) {
         Ok(gpu) => gpu,
         Err(error) => {
             eprintln!("GPU を使うテストを飛ばします: {error}");
@@ -80,7 +86,7 @@ fn scene(shader: &str) -> Option<Scene> {
         }
     };
     let surface = gpu.add_offscreen(SIZE, SIZE);
-    let mut resources = ResourceManager::new(resource_config());
+    let mut resources = ResourceManager::new(ResourceConfig { texture_atlas, ..ResourceConfig::for_tests() });
     let shader = resources.register_shader(&format!("{STRUCTS}{shader}")).unwrap();
 
     Some(Scene { gpu, surface, resources, shader })
@@ -1557,5 +1563,259 @@ fn text_shader_uses_clip() {
         assert!(resources.shader_uses_clip(text));
         assert!(resources.shader_uses_clip(clip));
         assert!(!resources.shader_uses_clip(plain));
+    }
+}
+
+// ---- BGRA・外の GPU の絵（§11 画像の形式・外の GPU の絵）----
+
+// アトラスの 0 段目の、x, y から w × h の画素（RGBA）を読み戻す
+fn read_atlas(scene: &Scene, layer: u32, x: u32, y: u32, width: u32, height: u32) -> Vec<[u8; 4]> {
+    let atlas = scene.gpu.renderer().atlas().texture();
+    let device = scene.gpu.device();
+    let row = (width * 4).next_multiple_of(256);
+    let readback = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: (row * height) as u64,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&Default::default());
+
+    encoder.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo { texture: atlas, mip_level: 0, origin: wgpu::Origin3d { x, y, z: layer }, aspect: wgpu::TextureAspect::All },
+        wgpu::TexelCopyBufferInfo { buffer: &readback, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: None } },
+        wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+    );
+    scene.gpu.queue().submit([encoder.finish()]);
+    readback.map_async(wgpu::MapMode::Read, .., |result| result.unwrap());
+    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+
+    let data = readback.get_mapped_range(..).unwrap();
+    (0..height)
+        .flat_map(|j| (0..width).map(move |i| (j, i)))
+        .map(|(j, i)| {
+            let index = (j * row + i * 4) as usize;
+            [data[index], data[index + 1], data[index + 2], data[index + 3]]
+        })
+        .collect()
+}
+
+// RGBA の並びを BGRA に
+fn to_bgra(rgba: &[u8]) -> Vec<u8> {
+    rgba.chunks(4).flat_map(|p| [p[2], p[1], p[0], p[3]]).collect()
+}
+
+#[test]
+fn bgra_texture_is_drawn_like_rgba() {
+    let Some(mut scene) = scene(SHADER_TEXTURED) else { return };
+    let mut manager = manager_uv(&mut scene);
+    let texture = scene.resources.register_texture_bgra(2, 2, &to_bgra(&QUADRANTS)).unwrap();
+    let mut sprite = textured_square(&scene, Vector2f::ZERO);
+    sprite.texture(texture);
+
+    let pixels = draw_textured(&mut scene, &mut manager, &mut [&mut sprite]);
+    assert_color(pixel(&pixels, 8, 8), [255, 0, 0], "左上");
+    assert_color(pixel(&pixels, 24, 8), [0, 255, 0], "右上");
+    assert_color(pixel(&pixels, 8, 24), [0, 0, 255], "左下");
+    assert_color(pixel(&pixels, 24, 24), [255, 255, 255], "右下");
+
+    // BGRA で替える。転送先のテクスチャは使い回す
+    let reversed: Vec<u8> = QUADRANTS.chunks(4).rev().flatten().copied().collect();
+    let source = scene.gpu.renderer().atlas().source(texture.slot()).unwrap().clone();
+    scene.resources.update_texture_bgra(texture, &to_bgra(&reversed)).unwrap();
+    let pixels = draw_textured(&mut scene, &mut manager, &mut [&mut sprite]);
+    assert_eq!(scene.gpu.renderer().atlas().source(texture.slot()), Some(&source));
+    assert_color(pixel(&pixels, 8, 8), [255, 255, 255], "替えた後の左上");
+    assert_color(pixel(&pixels, 24, 24), [255, 0, 0], "替えた後の右下");
+
+    // RGBA で替えたら、転送先のテクスチャは手放す
+    scene.resources.update_texture_rgba(texture, &QUADRANTS).unwrap();
+    let pixels = draw_textured(&mut scene, &mut manager, &mut [&mut sprite]);
+    assert!(scene.gpu.renderer().atlas().source(texture.slot()).is_none());
+    assert_color(pixel(&pixels, 8, 8), [255, 0, 0], "RGBA に戻した左上");
+}
+
+// GPU で写しても、値は 1 も変わらない（sRGB を線形に直して sRGB に戻す）。余白は端の画素の複製
+#[test]
+fn bgra_copy_is_exact_and_padded_with_edges() {
+    let Some(mut scene) = scene(SHADER_TEXTURED) else { return };
+    let mut manager = manager_uv(&mut scene);
+    let rgba: Vec<u8> = (0..256u32).flat_map(|i| [i as u8, 255 - i as u8, (i * 7 % 256) as u8, (i * 3 % 256) as u8]).collect();
+    let texture = scene.resources.register_texture_bgra(256, 1, &to_bgra(&rgba)).unwrap();
+    draw_textured(&mut scene, &mut manager, &mut []);
+
+    let p = scene.gpu.renderer().atlas().placement(texture.slot()).unwrap();
+    let inner = read_atlas(&scene, p.layer, p.inner_x, p.inner_y, 256, 1);
+    let expected: Vec<[u8; 4]> = rgba.chunks(4).map(|c| [c[0], c[1], c[2], c[3]]).collect();
+    assert_eq!(inner, expected);
+
+    // 左上の余白の角は、左上の画素
+    let corner = read_atlas(&scene, p.layer, p.outer_x, p.outer_y, 1, 1);
+    assert_eq!(corner[0], expected[0]);
+}
+
+#[test]
+fn external_frame_size_mismatch_is_err() {
+    // 外の絵を作れる環境でだけ確かめる
+    #[cfg(target_vendor = "apple")]
+    {
+        let Some(mut scene) = scene(SHADER_TEXTURED) else { return };
+        let surface = io_surface::create(2, 2, &to_bgra(&QUADRANTS));
+        let texture = scene.resources.register_texture_rgba(1, 1, &[0; 4]).unwrap();
+        let frame = scene.gpu.import_external_image(io_surface::image(&surface)).unwrap();
+
+        let error = scene.resources.update_external_texture(texture, frame).unwrap_err();
+        assert!(matches!(
+            error,
+            crate::error::LonasError::ExternalTextureSizeMismatch { width: 1, height: 1, frame_width: 2, frame_height: 2 }
+        ));
+    }
+}
+
+// テスト用の IOSurface。中身はテストの準備として CPU で書く（Lonas の道は CPU を通らない）
+#[cfg(target_vendor = "apple")]
+pub(super) mod io_surface {
+    use std::ptr::NonNull;
+
+    use objc2_core_foundation::{CFDictionary, CFNumber, CFRetained, CFString};
+    use objc2_io_surface::{
+        IOSurfaceLockOptions, IOSurfaceRef, kIOSurfaceBytesPerElement, kIOSurfaceHeight, kIOSurfacePixelFormat, kIOSurfaceWidth,
+    };
+
+    use crate::gpu::ExternalImage;
+
+    pub(crate) fn create_with_format(width: u32, height: u32, format: &[u8; 4]) -> CFRetained<IOSurfaceRef> {
+        // SAFETY: 定数の CFString を読むだけ
+        let keys: [&CFString; 4] = unsafe { [kIOSurfaceWidth, kIOSurfaceHeight, kIOSurfaceBytesPerElement, kIOSurfacePixelFormat] };
+        let values = [
+            CFNumber::new_i32(width as i32),
+            CFNumber::new_i32(height as i32),
+            CFNumber::new_i32(4),
+            CFNumber::new_i32(u32::from_be_bytes(*format) as i32),
+        ];
+        let values: Vec<&CFNumber> = values.iter().map(|value| &**value).collect();
+        let properties = CFDictionary::from_slices(&keys, &values);
+
+        // SAFETY: 正しい型の値だけを持つ辞書
+        unsafe { IOSurfaceRef::new(properties.as_opaque()) }.expect("IOSurface を作れません")
+    }
+
+    // B, G, R, A の並びの bgra で埋めた IOSurface
+    pub(crate) fn create(width: u32, height: u32, bgra: &[u8]) -> CFRetained<IOSurfaceRef> {
+        let surface = create_with_format(width, height, b"BGRA");
+        fill(&surface, |x, y| {
+            let i = ((y * width + x) * 4) as usize;
+            [bgra[i], bgra[i + 1], bgra[i + 2], bgra[i + 3]]
+        });
+        surface
+    }
+
+    // 画素ごとに BGRA を返す関数で埋める
+    pub(crate) fn fill(surface: &IOSurfaceRef, color: impl Fn(u32, u32) -> [u8; 4]) {
+        // SAFETY: lock の間だけ、行の長さ（bytes_per_row）を守って書く
+        unsafe {
+            surface.lock(IOSurfaceLockOptions::empty(), std::ptr::null_mut());
+            let base = surface.base_address().as_ptr().cast::<u8>();
+            let row = surface.bytes_per_row();
+
+            for y in 0..surface.height() {
+                let line = std::slice::from_raw_parts_mut(base.add(y * row), surface.width() * 4);
+                for (x, texel) in line.chunks_mut(4).enumerate() {
+                    texel.copy_from_slice(&color(x as u32, y as u32));
+                }
+            }
+
+            surface.unlock(IOSurfaceLockOptions::empty(), std::ptr::null_mut());
+        }
+    }
+
+    pub(crate) fn image(surface: &IOSurfaceRef) -> ExternalImage {
+        ExternalImage::IoSurface(NonNull::from(surface).cast())
+    }
+}
+
+#[cfg(target_vendor = "apple")]
+#[test]
+fn io_surface_is_drawn_and_replaced() {
+    let Some(mut scene) = scene(SHADER_TEXTURED) else { return };
+    let mut manager = manager_uv(&mut scene);
+    let first = io_surface::create(2, 2, &to_bgra(&QUADRANTS));
+    let frame = scene.gpu.import_external_image(io_surface::image(&first)).unwrap();
+    assert_eq!(frame.size(), (2, 2));
+    let texture = scene.resources.register_external_texture(frame).unwrap();
+    let mut sprite = textured_square(&scene, Vector2f::ZERO);
+    sprite.texture(texture);
+
+    let pixels = draw_textured(&mut scene, &mut manager, &mut [&mut sprite]);
+    assert_color(pixel(&pixels, 8, 8), [255, 0, 0], "左上");
+    assert_color(pixel(&pixels, 24, 8), [0, 255, 0], "右上");
+    assert_color(pixel(&pixels, 8, 24), [0, 0, 255], "左下");
+    assert_color(pixel(&pixels, 24, 24), [255, 255, 255], "右下");
+    // 外の絵は、次に替えるまで持つ
+    assert!(scene.gpu.renderer().atlas().source(texture.slot()).is_some());
+
+    // 別の IOSurface に替える（動画の次のフレーム）
+    let reversed: Vec<u8> = QUADRANTS.chunks(4).rev().flatten().copied().collect();
+    let second = io_surface::create(2, 2, &to_bgra(&reversed));
+    let frame = scene.gpu.import_external_image(io_surface::image(&second)).unwrap();
+    scene.resources.update_external_texture(texture, frame).unwrap();
+    let pixels = draw_textured(&mut scene, &mut manager, &mut [&mut sprite]);
+    assert_color(pixel(&pixels, 8, 8), [255, 255, 255], "替えた後の左上");
+    assert_color(pixel(&pixels, 24, 24), [255, 0, 0], "替えた後の右下");
+
+    // 解除したら手放す
+    scene.resources.unregister_texture(texture);
+    draw_textured(&mut scene, &mut manager, &mut []);
+    assert!(scene.gpu.renderer().atlas().source(texture.slot()).is_none());
+}
+
+#[cfg(target_vendor = "apple")]
+#[test]
+fn io_surface_with_other_pixel_format_is_err() {
+    let Some(scene) = scene(SHADER_TEXTURED) else { return };
+    let surface = io_surface::create_with_format(2, 2, b"RGBA");
+    let error = scene.gpu.import_external_image(io_surface::image(&surface)).unwrap_err();
+    assert!(matches!(error, crate::error::LonasError::UnsupportedExternalImage { .. }), "{error}");
+}
+
+// 3840×2160 の BGRA の IOSurface を、CPU で写さずにアトラスへ置いて描く（Aevon の 04d の 15 の 4）
+#[cfg(target_vendor = "apple")]
+#[test]
+fn io_surface_4k_is_copied_on_gpu() {
+    const W: u32 = 3840;
+    const H: u32 = 2160;
+    let mut config = test_config();
+    config.texture_atlas.size = 4096;
+    config.texture_atlas.mip_level_count = 1;
+    let Some(mut scene) = scene_with(SHADER_TEXTURED, config) else { return };
+    let mut manager = manager_uv(&mut scene);
+    // 位置で色が変わる絵（B = x の下位、G = y の下位、R = x と y の上位、A = 255）
+    let color = |x: u32, y: u32| [(x % 256) as u8, (y % 256) as u8, ((x / 256) * 16 + y / 256) as u8, 255];
+    let surface = io_surface::create_with_format(W, H, b"BGRA");
+    io_surface::fill(&surface, color);
+
+    let frame = scene.gpu.import_external_image(io_surface::image(&surface)).unwrap();
+    assert_eq!(frame.size(), (W, H));
+    let texture = scene.resources.register_external_texture(frame).unwrap();
+    let mut sprite = textured_square(&scene, Vector2f::ZERO);
+    sprite.texture(texture);
+    let pixels = draw_textured(&mut scene, &mut manager, &mut [&mut sprite]);
+    // 画面の左上（0〜32）に、絵全体を縮めて描いている（Nearest）。画面の画素 (0, 0) の中心は、絵の (60, 33) に当たる
+    let [b, g, r, _] = color(W / 64, H / 64);
+    assert_color(pixel(&pixels, 0, 0), [r, g, b], "画面の左上");
+
+    let p = scene.gpu.renderer().atlas().placement(texture.slot()).unwrap();
+    for (x, y) in [(0, 0), (W - 1, 0), (0, H - 1), (W - 1, H - 1), (1234, 987), (2047, 1500)] {
+        let [b, g, r, a] = color(x, y);
+        let texel = read_atlas(&scene, p.layer, p.inner_x + x, p.inner_y + y, 1, 1)[0];
+        assert_eq!(texel, [r, g, b, a], "({x}, {y}) の画素");
+    }
+
+    // 行をまるごと比べる（途中の行）
+    let y = 1080;
+    let row = read_atlas(&scene, p.layer, p.inner_x, p.inner_y + y, W, 1);
+    for (x, texel) in row.iter().enumerate() {
+        let [b, g, r, a] = color(x as u32, y);
+        assert_eq!(*texel, [r, g, b, a], "({x}, {y}) の画素");
     }
 }

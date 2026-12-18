@@ -1713,7 +1713,12 @@ let mut resource_manager = ResourceManager::new(ResourceConfig {
 let shader_id: ShaderId = resource_manager.register_shader(wgsl_source)?;          // naga で検査し、約束事（§11 シェーダーとの約束事）も調べる。合わなければ Err
 let texture_id: TextureId = resource_manager.register_texture(encoded_bytes)?;     // PNG / JPEG など
 let texture_id: TextureId = resource_manager.register_texture_rgba(width, height, &rgba_bytes)?; // RGBA の生データ
+let texture_id: TextureId = resource_manager.register_texture_bgra(width, height, &bgra_bytes)?; // BGRA の生データ（並びは GPU で直す）
 resource_manager.update_texture_rgba(texture_id, &rgba_bytes)?;  // 同じ大きさで中身だけ替える。大きさが合わなければ Err（§11 画像の形式）
+resource_manager.update_texture_bgra(texture_id, &bgra_bytes)?;
+let frame: ExternalFrame = gpu.import_external_image(ExternalImage::IoSurface(surface))?; // OS が GPU に持つ絵を包む（§11 外の GPU の絵）
+let texture_id: TextureId = resource_manager.register_external_texture(frame)?;
+resource_manager.update_external_texture(texture_id, next_frame)?;
 resource_manager.unregister_shader(shader_id);
 resource_manager.unregister_texture(texture_id);
 resource_manager.is_shader_valid(shader_id);  // 登録解除済み・別の ResourceManager の ID なら false
@@ -1736,6 +1741,7 @@ gpu.end_frame(&mut resource_manager, &mut [ /* SurfaceDraw ... */ ])?;
 | シェーダー | ID の発行、WGSL の保持、**naga で WGSL と約束事を検査**して `Result` を返す | 未作成のものから `create_shader_module` で作る |
 | テクスチャ | ID の発行、画像の読み込み（RGBA への変換） | アトラス上の配置を決め、ピクセルを `write_texture` で転送し、ミップマップを作る。転送後、`ResourceManager` 側の画像のデータは捨てる |
 | 中身の差し替え | 大きさを確かめ、新しい画像を持って書き直しの要求を積む | 同じ配置に転送し直し、ミップマップを作り直す。配置と `texture_rects` の表は変えない |
+| BGRA・外の GPU の絵 | 大きさを確かめ、BGRA の画像か `ExternalFrame` を持って登録・書き直しの要求を積む。`ExternalFrame` を作るのは `GpuContext::import_external_image` | 写し元のテクスチャから、描画で並びを直してアトラスの配置へ写す（§11 外の GPU の絵） |
 | 解除 | ID を無効にし、解除の要求を積む | GPU 上の実体を破棄し、その ID を使うパイプラインのキャッシュを捨てる |
 
 - `ResourceManager` は登録・解除の要求を溜めておき、`end_frame(&mut resource_manager, ...)` で `GpuContext` が取り出して反映する。そのため引数は `&mut`
@@ -1786,6 +1792,52 @@ gpu.end_frame(&mut resource_manager, &mut [ /* SurfaceDraw ... */ ])?;
 - 反映は次の `end_frame`（登録と同じ）。GPU に置く前に替えた場合は、登録の時に新しい中身を置く。同じフレームに何度替えても書き直しは 1 回で、最後に渡した中身を使う
 - 解除済みの ID・別の `ResourceManager` の ID は panic（`texture_size` と同じ）。替えた後、反映の前に解除したら、書き直しも取り消す
 - 却下案：大きさを変えられるようにする（アトラスの配置をし直すことになり、解除して登録し直すのと同じ）
+
+**決定：B, G, R, A の並びの生データも受け取る。`register_texture_bgra(width, height, bytes)`・`update_texture_bgra(id, bytes)`。**（Aevon の 04d の 15 の 2。OS の動画の絵は BGRA のため）
+
+- 長さの扱い（登録は panic、差し替えは `Err(TextureSizeMismatch)`）・反映の時期は RGBA と同じ。色も sRGB の値として扱う
+- 並びは GPU で直す。`end_frame` で、そのテクスチャ専用の `Bgra8Unorm` のテクスチャ（写し元）へ `write_texture` で転送し、描画でアトラスの配置へ写す（下の「外の GPU の絵」と同じ写し方）。CPU で並べ替える分と、余白を付ける分（RGBA の道は CPU で余白を足す）がなくなる。転送する量は RGBA と同じ
+- 写し元は同じ大きさのまま使い回す。RGBA で替えたら手放す。写し元の分（幅 × 高さ × 4 バイト）だけ GPU のメモリを多く使う
+- どの `register_*` で登録した `TextureId` でも、どの `update_*` でも替えられる（RGBA で登録して BGRA や外の絵で替えてよい）
+- 却下案：アトラスとは別の `Bgra8Unorm` のテクスチャとして持つ（シェーダーが 1 つのアトラスから読む約束（§11 TextureAtlas）が崩れ、`Object*` に貼る所を変える必要がある）
+
+#### 外の GPU の絵
+
+**決定：OS が GPU の上に持つ絵（動画を解いた絵など）を、CPU を通さずにテクスチャの中身にできる。**（Aevon の 04d の 15。4K・60 コマの動画で、CPU の並べ替えと転送が重いため）
+
+```rust
+// OS ごとの絵の札。持ち主は使う側。形は B, G, R, A 各 8 ビット・1 枚、色は sRGB の値
+#[non_exhaustive]
+pub enum ExternalImage {
+    IoSurface(NonNull<c_void>),        // macOS：IOSurfaceRef（CVPixelBufferGetIOSurface）。'BGRA'・平面 1 枚
+    D3D11SharedHandle(*mut c_void),    // Windows：D3D11 のテクスチャの共有の NT ハンドル。DXGI_FORMAT_B8G8R8A8_UNORM・1 枚・MSAA なし
+}
+
+let frame: ExternalFrame = gpu.import_external_image(ExternalImage::IoSurface(surface))?; // 使えなければ Err(UnsupportedExternalImage)
+let (width, height) = frame.size();
+let texture = resource_manager.register_external_texture(frame)?;   // 収まらない・満ちている時は register_texture と同じ Err
+resource_manager.update_external_texture(texture, next_frame)?;     // 大きさが違えば Err(ExternalTextureSizeMismatch)
+object.texture(texture);                                            // 貼る所は今のまま
+```
+
+- **2 段に分ける。**絵を wgpu のテクスチャに包む所（`GpuContext::import_external_image`）は GPU のデバイスが要り、バックエンドによって使えるかが決まる。`ResourceManager` は GPU を知らない（§11 GPU との分担）ため、包んだ物（`ExternalFrame`）を受け取る。包むのは呼んだ時にすぐ行い、使えなければその場で `Err` を返す
+- **包み方：**
+  - macOS（Metal）：IOSurface から `newTextureWithDescriptor:iosurface:plane:` で `MTLTexture`（`BGRA8Unorm`）を作り、wgpu-hal の `texture_from_raw` と `Device::create_texture_from_hal` で wgpu のテクスチャにする。`MTLTexture` が IOSurface を参照し続ける。写しは作らない
+  - Windows（DirectX 12）：`ID3D12Device::OpenSharedHandle` で NT ハンドルを `ID3D12Resource` として開き、同じく wgpu のテクスチャにする。開いた後もハンドルは使う側の物（閉じるのは使う側）
+  - **決定：Windows は DirectX 12 で開く。Vulkan では取り込まない。**D3D11 の共有テクスチャは D3D12 で開くのが一番短い道で、追加のクレートが要らない（`windows` クレートは wgpu-hal と同じ版）。Vulkan で取り込むには `VK_KHR_external_memory_win32` と専用のメモリの割り当てを Lonas が持つ必要があり、wgpu に口がない。`Backend::Auto` の Windows で Vulkan が選ばれた場合は `Err` になるため、外の絵を使うなら `Backend::DirectX12` を指定する
+  - それ以外（Metal 以外での IOSurface、DirectX 12 以外での共有ハンドル、Linux など）、形が違う（'BGRA' 以外・平面が 2 枚以上・配列・MSAA）、開けない → `Err(UnsupportedExternalImage { reason })`。使う側は CPU の道（`update_texture_bgra` など）に戻る
+- **アトラスへは GPU の描画で写す。**`end_frame` で、外の絵を写し元にして、アトラスの配置（余白を含む）へ全画面の三角形を 1 つ描く。`textureLoad` で読むため値は補間されず、範囲の外は端の画素になる（§11 にじみ対策）。`Bgra8Unorm` で読んだ sRGB の値を線形に直して返し、sRGB のアトラスに書く時に戻るため、値は変わらない（テストで 0〜255 のすべてが同じ値に戻ることを確かめた）。この後、ミップマップを作る（§11 ミップマップ）
+  - CPU は絵の画素に触れない。GPU の上で 1 回写す（4K で 33 MB を読んで書く）。写さずに外の絵をそのままシェーダーに渡すと、シェーダーが読むアトラスが 1 つという約束（§11 TextureAtlas）と、バッチング（§10）が崩れるため
+  - 4K の絵を置くには、アトラスの `size` が余白を含めて 3840 より大きい必要がある（例：4096）。収まらなければ登録が `Err(TextureTooLarge)`
+- **絵を持つ期間：**Lonas は渡された絵を、次にそのテクスチャの中身を替えるか解除するまで持つ（`ExternalFrame` の中の wgpu のテクスチャが元の絵を参照する）。写しは作らない
+  - 使う側は、絵を `update_external_texture` に渡した後、**その後の `end_frame` が返るまで、絵の中身を書き換えない**。Lonas が絵を読むのは `end_frame` の中で送る GPU の命令の中のため。動画なら、前のフレームの絵（CVPixelBuffer など）を 1 フレーム多く持っておけばよい
+  - Windows では、D3D11 側の書き込み（Media Foundation のデコード・コピー）が GPU で終わってから `update_external_texture` を呼ぶ（キー付きミューテックスなどの同期は Lonas は行わない）
+- 同じフレームに何度替えても写すのは 1 回で、最後に渡した絵を使う（`update_texture_rgba` と同じ）。前に渡した `ExternalFrame` は手放す
+- `ExternalFrame` は `Send`。`ExternalImage` は生のポインターを持つため `Send` ではない（包むのは `GpuContext` のあるスレッドで行う）
+- 使う側の型（objc2・windows クレート）を公開の型に出さない。生のポインターで受けるため、使う側はどの版の objc2・windows を使っていてもよい
+- 試し：`examples/external_texture.rs`（macOS）。3840×2160 の BGRA の IOSurface 3 枚を毎フレーム差し替えて描く。手元（2026-12-19、Apple シリコンの Mac、release）で、外の絵の道はプロセスの CPU 7%（1 フレーム 1.1 ms）、BGRA の道は 32%（5.4 ms）、CPU で RGBA に並べ替える道は 87%（14.4 ms）。どれも 60 fps
+- 却下案：`register_external_texture(&gpu, image)` のように `ResourceManager` の関数に `GpuContext` を渡す（§11 GPU との分担の却下案と同じ。`ResourceManager` が GPU に依存する）
+- 却下案：使えるかを問い合わせる関数を別に置く（`import_external_image` の `Err` で分かる。最初の 1 回で `Err` なら CPU の道に切り替えればよい）
 
 ### TextureAtlas
 
@@ -2192,7 +2244,9 @@ pub enum LonasError {
     // 登録時の入力（§11 ResourceManager）
     InvalidShader { message: String },  // naga の検査結果と、約束事の検査（§11 シェーダーとの約束事）
     IncompatibleShader { message: String },  // shader_fits：2D / 3D・VertexLayout に合わない
-    TextureSizeMismatch { width: u32, height: u32, len: usize }, // update_texture_rgba の長さが登録した大きさと違う
+    UnsupportedExternalImage { reason: String }, // import_external_image：このバックエンド・この絵の形では使えない（§11 外の GPU の絵）
+    TextureSizeMismatch { width: u32, height: u32, len: usize }, // update_texture_rgba / bgra の長さが登録した大きさと違う
+    ExternalTextureSizeMismatch { width: u32, height: u32, frame_width: u32, frame_height: u32 }, // update_external_texture の絵の大きさが違う
     ImageDecode(image::ImageError),     // image の feature が有効な場合のみ
     InvalidFont,                        // フォントとして読めない（§13 フォントの登録。text の feature が有効な場合のみ）
 }

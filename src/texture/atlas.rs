@@ -7,7 +7,8 @@ use bytemuck::{Pod, Zeroable};
 
 use super::packer::{Placement, ShelfPacker};
 use crate::config::{FilterMode, LonasConfig};
-use crate::resource::TextureData;
+use crate::resource::{TextureContents, TextureData};
+use wgpu::util::DeviceExt;
 
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 // テクスチャ未指定を表す色（ピンク紫、§11 texture() を呼ばなかった Object*）
@@ -37,7 +38,10 @@ pub(crate) struct Atlas {
     // テクスチャの番号 → アトラス上の範囲とレイヤー（§11 UV の変換）
     rects: wgpu::Buffer,
     placements: HashMap<u32, Placement>,
+    // BGRA・外の絵の写し元（§11 外の GPU の絵）。BGRA は転送先として使い回し、外の絵は次に替えるか解除するまで持つ
+    sources: HashMap<u32, wgpu::Texture>,
     mipmap: MipmapGenerator,
+    blit: Blit,
 }
 
 impl Atlas {
@@ -69,11 +73,13 @@ impl Atlas {
             sampler,
             rects: create_rects(device, 64),
             placements: HashMap::new(),
+            sources: HashMap::new(),
             mipmap: MipmapGenerator::new(device),
+            blit: Blit::new(device),
         };
 
         // 番号 0 はテクスチャ未指定のピンク紫の 1 画素
-        result.add(device, queue, 0, missing, &TextureData::from_rgba(1, 1, MISSING.to_vec()));
+        result.add(device, queue, 0, missing, TextureData::from_rgba(1, 1, MISSING.to_vec()));
 
         result
     }
@@ -92,60 +98,106 @@ impl Atlas {
 
     // 登録の時に決めた場所へ、余白を付けて転送し、ミップマップを作る（end_frame の「2. リソースの反映」）
     // 場所のレイヤーがまだなければ増やす。ミップマップは自分の encoder ですぐに送る。同じフレームの後の登録でレイヤーを増やしても、作り終えた内容をコピーできるように
-    pub(crate) fn add(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, slot: u32, placement: Placement, data: &TextureData) {
+    pub(crate) fn add(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, slot: u32, placement: Placement, data: TextureData) {
         assert_eq!((placement.width, placement.height), (data.width, data.height), "テクスチャの中身の大きさが配置と違います");
 
         if placement.layer >= self.layers {
             self.add_layers(device, queue, placement.layer + 1);
         }
 
-        self.upload(device, queue, &placement, data);
+        self.upload(device, queue, slot, &placement, data);
         self.placements.insert(slot, placement);
         self.write_rect(device, queue, slot);
     }
 
-    // 同じ大きさの新しい中身を、同じ場所に書き直す（update_texture_rgba）。配置と texture_rects の表は変わらない
-    pub(crate) fn update(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, slot: u32, data: &TextureData) {
+    // 同じ大きさの新しい中身を、同じ場所に書き直す（update_texture_*）。配置と texture_rects の表は変わらない
+    pub(crate) fn update(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, slot: u32, data: TextureData) {
         let placement = *self.placements.get(&slot).expect("アトラスに置いていないテクスチャの中身を替えようとしました");
 
         assert_eq!((placement.width, placement.height), (data.width, data.height), "テクスチャの中身の大きさが配置と違います");
-        self.upload(device, queue, &placement, data);
+        self.upload(device, queue, slot, &placement, data);
     }
 
-    // 余白を付けて転送し、ミップマップを作る
-    fn upload(&self, device: &wgpu::Device, queue: &wgpu::Queue, placement: &Placement, data: &TextureData) {
-        let padded = pad_with_edges(data, placement);
+    // 余白を付けて置き、ミップマップを作る
+    // RGBA はそのまま転送する。BGRA と外の絵は GPU の描画で並びを直して写す（CPU で並べ替えない、§11 外の GPU の絵）
+    fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, slot: u32, placement: &Placement, data: TextureData) {
+        let mut encoder = device.create_command_encoder(&Default::default());
 
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &self.texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d { x: placement.outer_x, y: placement.outer_y, z: placement.layer },
-                aspect: wgpu::TextureAspect::All,
-            },
-            &padded,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(placement.outer_width * 4),
-                rows_per_image: Some(placement.outer_height),
-            },
-            wgpu::Extent3d { width: placement.outer_width, height: placement.outer_height, depth_or_array_layers: 1 },
-        );
+        match data.contents {
+            TextureContents::Rgba(pixels) => {
+                let padded = pad_with_edges(&pixels, data.width, data.height, placement);
+                self.sources.remove(&slot);
 
-        if self.mip_level_count > 1 {
-            let mut encoder = device.create_command_encoder(&Default::default());
-
-            for level in 1..self.mip_level_count {
-                self.mipmap.generate(device, &mut encoder, &self.texture, placement, level);
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &self.texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d { x: placement.outer_x, y: placement.outer_y, z: placement.layer },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    &padded,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(placement.outer_width * 4),
+                        rows_per_image: Some(placement.outer_height),
+                    },
+                    wgpu::Extent3d { width: placement.outer_width, height: placement.outer_height, depth_or_array_layers: 1 },
+                );
             }
+            TextureContents::Bgra(pixels) => {
+                let source = self.bgra_source(device, slot, data.width, data.height);
 
-            queue.submit([encoder.finish()]);
+                // write_texture は、この後に送る encoder より先に GPU に届く
+                queue.write_texture(
+                    source.as_image_copy(),
+                    &pixels,
+                    wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(data.width * 4), rows_per_image: Some(data.height) },
+                    wgpu::Extent3d { width: data.width, height: data.height, depth_or_array_layers: 1 },
+                );
+                self.blit.copy(device, &mut encoder, &self.texture, &source, placement);
+            }
+            TextureContents::External(frame) => {
+                self.blit.copy(device, &mut encoder, &self.texture, frame.texture(), placement);
+                // 次に替えるか解除するまで持つ（使う側との約束）
+                self.sources.insert(slot, frame.texture().clone());
+            }
         }
+
+        for level in 1..self.mip_level_count {
+            self.mipmap.generate(device, &mut encoder, &self.texture, placement, level);
+        }
+
+        queue.submit([encoder.finish()]);
+    }
+
+    // BGRA を転送する Bgra8Unorm のテクスチャ。同じ大きさの前のものがあれば使い回す
+    fn bgra_source(&mut self, device: &wgpu::Device, slot: u32, width: u32, height: u32) -> wgpu::Texture {
+        if let Some(source) = self.sources.get(&slot)
+            && source.usage().contains(wgpu::TextureUsages::COPY_DST)
+            && (source.width(), source.height()) == (width, height)
+        {
+            return source.clone();
+        }
+
+        let source = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Lonas BGRA source"),
+            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Bgra8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        self.sources.insert(slot, source.clone());
+
+        source
     }
 
     // 場所の空きは ResourceManager が戻す。表の値は番号が再利用されるまで残す（§11 UV の変換）
     pub(crate) fn remove(&mut self, slot: u32) {
         self.placements.remove(&slot);
+        self.sources.remove(&slot);
     }
 
     #[cfg(test)]
@@ -156,6 +208,12 @@ impl Atlas {
     #[cfg(test)]
     pub(crate) fn placement(&self, slot: u32) -> Option<Placement> {
         self.placements.get(&slot).copied()
+    }
+
+    // 写し元として持っているテクスチャ（BGRA の転送先・外の絵）
+    #[cfg(test)]
+    pub(crate) fn source(&self, slot: u32) -> Option<&wgpu::Texture> {
+        self.sources.get(&slot)
     }
 
     #[cfg(test)]
@@ -219,17 +277,17 @@ impl Atlas {
 }
 
 // 余白を、テクスチャの端の画素を複製して埋める（端で ClampToEdge と同じ見た目になる、§11 にじみ対策）
-fn pad_with_edges(data: &TextureData, placement: &Placement) -> Vec<u8> {
+fn pad_with_edges(pixels: &[u8], width: u32, height: u32, placement: &Placement) -> Vec<u8> {
     let (left, top) = (placement.inner_x - placement.outer_x, placement.inner_y - placement.outer_y);
     let mut padded = Vec::with_capacity((placement.outer_width * placement.outer_height * 4) as usize);
 
     for y in 0..placement.outer_height {
-        let source_y = (y as i64 - top as i64).clamp(0, data.height as i64 - 1) as u32;
+        let source_y = (y as i64 - top as i64).clamp(0, height as i64 - 1) as u32;
 
         for x in 0..placement.outer_width {
-            let source_x = (x as i64 - left as i64).clamp(0, data.width as i64 - 1) as u32;
-            let index = ((source_y * data.width + source_x) * 4) as usize;
-            padded.extend_from_slice(&data.pixels[index..index + 4]);
+            let source_x = (x as i64 - left as i64).clamp(0, width as i64 - 1) as u32;
+            let index = ((source_y * width + source_x) * 4) as usize;
+            padded.extend_from_slice(&pixels[index..index + 4]);
         }
     }
 
@@ -370,6 +428,120 @@ impl MipmapGenerator {
 
         pass.set_viewport(0.0, 0.0, (texture.width() >> level) as f32, (texture.height() >> level) as f32, 0.0, 1.0);
         pass.set_scissor_rect(x, y, w.max(1), h.max(1));
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &bind_group, &[]);
+        pass.draw(0..3, 0..1);
+    }
+}
+
+// BGRA の絵・外の絵を、アトラスの場所へ描画で写す（blit.wgsl）
+struct Blit {
+    pipeline: wgpu::RenderPipeline,
+    layout: wgpu::BindGroupLayout,
+}
+
+// blit.wgsl の Params
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct BlitParams {
+    origin: [u32; 2],
+    size: [u32; 2],
+}
+
+impl Blit {
+    fn new(device: &wgpu::Device) -> Self {
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Lonas atlas blit"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("blit.wgsl").into()),
+        });
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Lonas atlas blit"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Lonas atlas blit"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Lonas atlas blit"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState { module: &module, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(FORMAT.into())],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        Self { pipeline, layout }
+    }
+
+    // source（Bgra8Unorm、絵と同じ大きさ）を、アトラスの 0 段目の場所へ余白ごと写す
+    fn copy(&self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, atlas: &wgpu::Texture, source: &wgpu::Texture, placement: &Placement) {
+        assert_eq!((source.width(), source.height()), (placement.width, placement.height), "写し元の大きさが配置と違います");
+
+        let params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Lonas atlas blit"),
+            contents: bytemuck::bytes_of(&BlitParams { origin: [placement.inner_x, placement.inner_y], size: [placement.width, placement.height] }),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let source_view = source.create_view(&wgpu::TextureViewDescriptor { mip_level_count: Some(1), ..Default::default() });
+        let target = atlas.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2),
+            base_mip_level: 0,
+            mip_level_count: Some(1),
+            base_array_layer: placement.layer,
+            array_layer_count: Some(1),
+            ..Default::default()
+        });
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Lonas atlas blit"),
+            layout: &self.layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&source_view) },
+                wgpu::BindGroupEntry { binding: 1, resource: params.as_entire_binding() },
+            ],
+        });
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("Lonas atlas blit"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &target,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+
+        pass.set_viewport(0.0, 0.0, atlas.width() as f32, atlas.height() as f32, 0.0, 1.0);
+        pass.set_scissor_rect(placement.outer_x, placement.outer_y, placement.outer_width, placement.outer_height);
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &bind_group, &[]);
         pass.draw(0..3, 0..1);

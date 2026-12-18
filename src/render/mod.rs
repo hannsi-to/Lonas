@@ -147,12 +147,12 @@ impl Renderer {
                 ResourceChange::TextureAdded(id) => {
                     // 転送した後、ResourceManager 側の画像は捨てる（§11 GPU との分担）
                     if let Some(data) = resources.take_texture_data(id) {
-                        self.atlas.add(device, queue, id.slot(), resources.texture_placement(id), &data);
+                        self.atlas.add(device, queue, id.slot(), resources.texture_placement(id), data);
                     }
                 }
                 ResourceChange::TextureUpdated(id) => {
                     if let Some(data) = resources.take_texture_data(id) {
-                        self.atlas.update(device, queue, id.slot(), &data);
+                        self.atlas.update(device, queue, id.slot(), data);
                     }
                 }
                 ResourceChange::TextureRemoved(id) => self.atlas.remove(id.slot()),

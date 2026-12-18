@@ -50,3 +50,18 @@ required-features = ["text"]
 [[example]]
 name = "text_sdf"
 required-features = ["msdf"]
+
+# 外の GPU の絵（§11 外の GPU の絵）。macOS の IOSurface から Metal のテクスチャを作る。wgpu-hal が使う版と同じ
+[target.'cfg(target_vendor = "apple")'.dependencies]
+objc2 = "0.6"
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFBase", "CFDictionary", "CFNumber", "CFString"] }
+objc2-io-surface = { version = "0.3.2", default-features = false, features = ["std", "IOSurfaceRef", "IOSurfaceTypes", "objc2", "objc2-core-foundation"] }
+objc2-metal = { version = "0.3.2", default-features = false, features = ["std", "MTLDevice", "MTLTexture", "MTLResource", "MTLPixelFormat", "MTLTypes", "objc2-io-surface"] }
+
+# テストで IOSurface を作り、CPU で中身を書く（IOSurface の lock に libc が要る）
+[target.'cfg(target_vendor = "apple")'.dev-dependencies]
+objc2-io-surface = { version = "0.3.2", default-features = false, features = ["libc"] }
+
+# Windows は D3D11 の共有の NT ハンドルを DirectX 12 で開く。wgpu-hal が使う版と同じ
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", default-features = false, features = ["Win32_Foundation", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi_Common"] }
