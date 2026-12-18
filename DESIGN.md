@@ -2680,13 +2680,14 @@ let layout: TextLayout = resource_manager.layout_text(&TextStyle {
     align: TextAlign::Left,            // Left / Center / Right
     bold_weight: 0.03,                 // TextFormat::Bold で太らせる量（em に対する割合）
     outline_width: 0.05,               // TextFormat::Outline の太さ（em に対する割合）
+    orientation: Orientation::Horizontal, // Horizontal / Vertical（下記の「縦書き」）
 }, &Formatted::parse("§[red]赤い字§[/]ふつうの字")?);
 let size = layout.size();              // 描く前に幅・高さが分かる（UI の配置に使う）
 
 // 毎フレーム
 object.begin();
 write_text(&mut object, &mut resource_manager, &layout, &TextWrite {
-    position: Vector3f::new(10.0, 10.0, 0.0), // 1 行目の左上（下記の「位置と揃え」）
+    position: Vector3f::new(10.0, 10.0, 0.0), // 1 行目の左上。縦書きは並べた物全体の左上（下記の「位置と揃え」「縦書き」）
     color: Color::WHITE,                       // 書式で色を上書きしていない字の色
     y_axis: YAxis::Down,                       // 2D の TopLeft なら Down、それ以外（3D を含む）は Up
     pixel_scale: 1.0,                          // 1 単位が画面の何ピクセルか。曲線の細かさに使う（下記）
@@ -2730,6 +2731,7 @@ pub enum TextFormat {
     SkipPush,                     // 積み上げた書式を退避して、素の状態に戻す
     SkipPop,                      // SkipPush で退避した書式に戻す
     Reset(ResetTarget),           // 書式を元に戻す（All か、項目ごと）
+    TateChuYoko,                  // これ以降の字を縦中横にする（縦書きの時だけ。下記の「縦書き」）
 }
 
 pub struct LineDecoration { pub line_width: f32, pub joint_type: JointType, pub lines: u32 } // 太さは em に対する割合。lines が 2 なら二重線
@@ -2755,6 +2757,7 @@ pub struct Shadow { pub distance: f32, pub angle: f32, pub color: Option<Color> 
 | `HideBox` | 字の代わりに、送り幅 × 行の高さの四角形を書く | 書き込み |
 | 下線・打消し線・上線 | 位置はフォントの値（`post` / `OS/2` テーブル）、太さは `LineDecoration::line_width` を使う（下記の「整形の結果」）。同じ線が続く字をまとめて 1 本にし、`Stroke` と同じ処理（`object/stroke.rs`）で端を `joint_type` に合わせる | 整形で位置、書き込みで形 |
 | `FontSize` / `SpaceX` / `SpaceY` / `NewLine` | 並べ方に使う | 整形 |
+| `TateChuYoko` | 縦書きで、続く字（4 字まで）を横に並べて 1 字の所に入れる（下記の「縦書き」） | 整形 |
 
 - 合成した太字と `Outline` の形はキャッシュのキーに含める（`(FontId, グリフ, 大きさの段階, 合成の太字, 縁取り)`）。`Italic` はキーに含めない
 - 1 つのグリフの中では、影 → 縁取り → 字 の順にインデックスを書く。2D は深度バッファを持たないため、同じ DrawCall の中では書いた順に重なる（§10 深度バッファとクリア）
@@ -2777,12 +2780,13 @@ pub struct Shadow { pub distance: f32, pub angle: f32, pub color: Option<Color> 
 ` と、UAX #14 で必ず改行する文字（U+2028 など）・`TextFormat::NewLine`。改行の文字そのものはグリフにしない
   2. 区間ごとに HarfRust で整形し、クラスターごとの送り幅を求める（`SpaceX` はここで足す）
   3. 折り返せる場所を UAX #14 で求め、幅に収まる最後の場所で改行する。改行した場所で整形し直さない（行をまたぐ合字はまれなため）
-- 書く向きは左から右の横書きだけ。右から左（アラビア語など）の混在（双方向）と縦書きは扱わない。文字体系と言語は区間ごとに HarfRust の推定に任せる
+- 書く向きは、左から右の横書きと、上から下の縦書き（行を右から左へ送る。下記の「縦書き」）。右から左（アラビア語など）の混在（双方向）は扱わない。文字体系と言語は区間ごとに HarfRust の推定に任せる
+  - 縦書きは Aevon の組 C（04d の 7・8）で足した。前は「縦書きは扱わない」と決めていた
 - どの `FontFamily` にもない字は、先頭のフォントの `.notdef`（多くのフォントで四角）を描く
 
 ### 位置と揃え
 
-- `TextWrite::position` は **1 行目の上端（ascender）の左端**。`TextAlign` の基準も、この点から `layout.size()` の幅の中で揃える
+- `TextWrite::position` は **1 行目の上端（ascender）の左端**（縦書きは並べた物全体の左上。下記の「縦書き」）。`TextAlign` の基準も、この点から `layout.size()` の幅の中で揃える
   - `Left`：行の左端を揃える。`Center` / `Right`：レイアウト全体の幅の中で、行ごとに中央 / 右に寄せる
 - 縦の揃え（箱の中で中央に置くなど）は持たない。`layout.size()` から使う側が位置を決める
 - 行の高さは、その行で一番大きい `FontSize` の行送りにする。`SpaceY` はその行の下に足す
@@ -2792,10 +2796,43 @@ pub struct Shadow { pub distance: f32, pub angle: f32, pub color: Option<Color> 
   - 行の上端から ascender × その行で一番大きい `FontSize` の位置をベースラインにする。行送りが ascender − descender より大きい分（line gap と倍率の分）は行の下に付く
 - 行末の空白（UAX #14 で行末に残る空白）は、幅に収まるかの判定と行の幅・揃えに含めない。グリフとしては残す
 - `layout.size()` は `(幅, 高さ)`。幅は一番長い行の幅（行末の空白を除く）。高さは最後の行の下端（ベースライン − descender × その行で一番大きい `FontSize`）までで、最後の行の行送りの余り・`SpaceY` は含めない
+- 縦書きの位置と揃えは、下記の「縦書き」
+
+### 縦書き
+
+（Aevon の組 C：04d の 7・8、Aevon の behavior.md「決定：縦書き」）
+
+**決定：`TextStyle::orientation`（`Orientation::Horizontal`・`Vertical`。既定は `Horizontal`）で書く向きを選ぶ。`Vertical` は字を上から下へ並べ、行（列）を右から左へ送る（日本語の普通の縦書き）。**行を左から右へ送る縦書き（モンゴル文字など）は扱わない
+
+- **決定：`TextStyle` の値の名前は変えず、縦書きでは読み方を変える。**`max_width` は 1 列の長さ（高さ）の上限、`TextAlign` の `Left`・`Center`・`Right` は上・中・下、`line_height` は列の送り（横の幅）、`letter_spacing`・`SpaceX` は字と字の縦の間、`SpaceY` は列の左に足す量
+- 折り返しは横書きと同じ（UAX #14・行末の空白・クラスターの境目で切る）。`max_width` を列の長さに当てるだけ
+- **字の形：**区間（上記の「整形・折り返し」の 1）を、さらに 立てる字・寝かせる字・縦中横 の並びに分けて HarfRust に渡す
+  - 立てる字は HarfRust に `Direction::TopToBottom` を渡す。HarfRust は縦の向きで `vert` を使う（「、」「。」「ー」「「」」などが縦の形になる。Noto Sans JP のように、かなも替えるフォントもある）。字の送りはフォントの `vmtx` の値。**フォントに `vmtx` がなければ 1 em**。字の横の位置と縦の原点は HarfRust の値（列の中心に字の横幅の中央を置く）
+  - **寝かせる字（Unicode の Vertical_Orientation が R の字：英字・数字・ラテン文字の記号など）は、横に整形して右に 90 度寝かせる。**送りは横の送り幅。フォントの上が右を向き、em の箱（ascender〜descender）の上下の中央が列の中心に来る
+  - 絵文字・かな・漢字・全角の英数字（Vertical_Orientation が U・Tu・Tr の字）は立てる。結合文字・異体字セレクター・ZWJ などは前の字に従う
+  - Vertical_Orientation（UAX #50）の表はそのまま持たず、主な範囲で分ける（`layout.rs` の `sideways`）。外れる字は、立てるか寝かせるかが UAX #50 と違うことがある
+  - 却下案：寝かせる字も `TopToBottom` で整形する。HarfRust は横書きの字を回さないため、英字が 1 字ずつ立って並ぶ
+- **位置：**原点（`TextWrite::position`）は **並べた物全体の左上**。1 列目は右の端に置く（横書きの「1 行目の上端の左端」と、行が 1 つなら x だけ違う）
+  - 列の太さは ascender − descender × その列で一番大きい `FontSize`（横書きの行の上端〜下端と同じ）。列の中心の線に字を置く
+  - `layout.size()` は `(幅, 高さ)`。幅は 1 列目の右端から最後の列の左端まで（最後の列の送りの余り・`SpaceY` は含めない）、高さは一番長い列の長さ（行末の空白を除く）
+  - `TextRow` は 1 列分で、軸を入れ替えて読む：`top`・`baseline`・`bottom` は列の左端・中心の線・右端の x、`height` は列の送り、`x` は揃えを反映した列の上端の y、`width` は列の長さ
+  - `PlacedGlyph::rotated` が `true` の字は、`position`（グリフの原点）のまわりに右へ 90 度回して書く。`advance` は字を並べる向き（縦）の送り。縦中横の字は横の送り
+  - 下線・打消し線・上線は縦に引く。位置は寝かせた字と同じくフォントの値を右へ回した所（下線は列の左、上線は列の右の端）。`PlacedLine::start` は線の中心の上端、`length` は下へ向かう長さ
+- **決定：縦中横は書式 `§[tcy]`〜`§[/tcy]`（`TextFormat::TateChuYoko`・`ResetTarget::TateChuYoko`。`§[tatechuyoko]` とも書ける）で示す。自動ではしない**
+  - 続けて縦中横の字（異体字セレクターなどを除いて 4 字まで）を横に整形し、1 em の所に横に並べる（左右の中央を列の中心、em の箱の上下の中央を 1 em の所の中央に置く）。並びの幅が 1 em を超えたら、収まるように字の大きさを縮める（縦も同じ割合で縮む。`PlacedGlyph::size` に入る）
+  - 縦中横の並びは 1 つのクラスターとして扱う。中で折り返さず、カーソルは中に置かない（中のバイトは頭に寄せる）
+  - **4 字を超えたら縦中横にせず、ふつうの縦書きで並べ、`layout_text` 1 回につき 1 度 `log` で警告する**
+  - 書体はその並び全体を持つ `FontFamily` を 1 つ選ぶ（並びの中でフォールバックしない）。`FontSize` が並びの途中で変わると、区間の境目で別の縦中横に分かれる
+  - 横書きでは何もしない（書式は受け取って捨てる）
+- **書き込み：**4 つの描き方（`Vector`・`Bitmap`・`Sdf`・`Msdf`）のどれでも、寝かせる字は形（三角形）か四角形の頂点を原点のまわりに回して書く。キャッシュの形・アトラスの画素は横書きと同じ物を使う
+  - `Bitmap` で寝かせた字は、ラスタライズした画素を回して貼るため画素の格子に揃わず、少しぼけることがある（受け入れる。Aevon の「決定：縦書き」の 7）
+  - 影のずれ（`Shadow::offset`）は回さない（画面の向きのまま）
+  - `HideBox` は、列の送り（`TextRow::height`、列の右端から）× そのクラスターの字の所（字間を含む）の四角形
+- 今は作らない物：ルビ・圏点・割注・縦書きのカーソルの動き（上下の矢印など。使う側が `caret_rect`・`hit_test` で作る）
 
 ### 整形の結果：TextLayout
 
-**決定：`TextLayout` は、y が下向きで、1 行目の上端の左端（`TextWrite::position`）を原点とする座標で持つ。**`write_text` が `y_axis` に合わせて y の符号を変える（`YAxis::Up` なら反転）。単位は頂点と同じ（`TextStyle::size` と同じ単位）
+**決定：`TextLayout` は、y が下向きで、1 行目の上端の左端（縦書きは並べた物全体の左上。どちらも `TextWrite::position`）を原点とする座標で持つ。**`write_text` が `y_axis` に合わせて y の符号を変える（`YAxis::Up` なら反転）。単位は頂点と同じ（`TextStyle::size` と同じ単位）
 
 ```rust
 pub struct TextLayout { /* 外から作らない */ }
@@ -2803,7 +2840,8 @@ impl TextLayout {
     pub fn size(&self) -> Vector2f;          // (幅, 高さ)（上記の「位置と揃え」）
     pub fn glyphs(&self) -> &[PlacedGlyph];  // 書く順（行の順、行の中は左から右）
     pub fn lines(&self) -> &[PlacedLine];    // 下線・打消し線・上線
-    pub fn rows(&self) -> &[TextRow];        // 行ごとの位置と大きさ（空の行も 1 行）
+    pub fn rows(&self) -> &[TextRow];        // 行ごとの位置と大きさ（空の行も 1 行。縦書きは列。上記の「縦書き」）
+    pub fn orientation(&self) -> Orientation; // TextStyle から写した書く向き
     pub fn bold_weight(&self) -> f32;        // TextStyle から写した値（書き込みで使う）
     pub fn outline_width(&self) -> f32;
 }
@@ -2826,6 +2864,7 @@ pub struct PlacedGlyph {
     pub cluster: usize,       // 書式を除いた文字列（Formatted::plain_text）の中のバイト位置
     pub row: usize,
     pub style: GlyphStyle,    // 書き込みで使う書式（下記）
+    pub rotated: bool,        // 縦書きで、原点のまわりに右へ 90 度寝かせて書く（上記の「縦書き」）
 }
 
 pub struct GlyphStyle {
@@ -2861,11 +2900,11 @@ pub struct PlacedLine {
 
 #### カーソルと押した所
 
-（Aevon の 04d の 9・10）横書きだけ。
+（Aevon の 04d の 9・10）横書きと縦書き。
 
 ```rust
 impl TextLayout {
-    pub fn caret_rect(&self, byte_index: usize) -> Rect; // 幅 0、高さは行の上から下
+    pub fn caret_rect(&self, byte_index: usize) -> Rect; // 横書きは幅 0・高さは行の上から下。縦書きは横の棒で高さ 0・幅は列の左から右
     pub fn hit_test(&self, point: Vector2f) -> usize;    // 一番近いカーソルの位置（バイト）
 }
 ```
@@ -2873,6 +2912,7 @@ impl TextLayout {
 - カーソルを置ける所は、クラスターの境目と行の端。クラスターの中のバイトは、そのクラスターの先頭に寄せる。文字列の長さより後ろは末尾
 - 折り返しの境目のバイトは、次の行の先頭に置く
 - `hit_test` は、点の y から行を選び（次の行の上端より上なら前の行）、その行で x が一番近い所を返す。範囲の外は一番近い行・端
+- 縦書きでは、点の x から列を選び（次の列の右端より右なら前の列）、その列で y が一番近い所を返す。座標の原点は並べた物全体の左上（`glyphs` と同じ）
 
 ### 書き込み：write_text の細部
 
@@ -2888,7 +2928,7 @@ impl TextLayout {
 - **注意：`Ghost` と、不透明度が 1 未満の色は、`Blend::Alpha` で描く `Object*` でだけ透ける。**`Opaque` は不透明度を捨てる（§10 描画順）。`write_text` は、`Ghost` のあるテキストを `blend()` で `Opaque` を指定した `Object*` に書いた時に、`Object*` ごとに一度だけ `log` で警告する（`blend()` を呼んでいない場合は分からないため警告しない。§13 3D の影・縁取りと同じ）
 - **注意：既定の影の色は字より暗いため、暗い背景の上ではほとんど見えない。**その場合は `Shadow::color` を指定する。また `Shadow` の既定の距離（0.06 em）は、24px の字で 1.4px ほど。目立たせたい場合は距離を大きくする
 - `Italic`（合成）は、フォントの座標の y（ベースラインからの高さ）に比例して x をずらす。影・縁取りも同じく傾ける
-- `HideBox` は、字・影・縁取りの代わりに、送り幅 × `TextRow::height` の四角形（行の上端から）を字の色で書く
+- `HideBox` は、字・影・縁取りの代わりに、送り幅 × `TextRow::height` の四角形（行の上端から）を字の色で書く（縦書きは上記の「縦書き」）
 - `Obfuscated` は、候補の字（gueiz の `OBFUSCATION_POOL`、英数字と記号）のうち、そのグリフのフォントにある字から、`(obfuscation_seed, TextLayout の中のグリフの番号)` の hash で選ぶ。フォントに候補がなければ元の字を書く
 - 線は `LineDecoration::lines` 本を、まとまりの中心が `PlacedLine` の位置に来るように、太さの 2 倍の間隔で並べる（gueiz と同じ）。端は `joint_type` に合わせ、`object/stroke.rs` で作る。線には影を付けない
 - 線と `HideBox` の三角形は、書き込む座標で反時計回りに揃える

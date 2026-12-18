@@ -5,6 +5,7 @@
 //   §[bold]§[size 48]大きな太字
 //   §[underline 0.05 round 2]二重下線
 //   §[color #ff8800]16 進でも指定できる
+//   縦書きで §[tcy]12§[/tcy] 月   ← 縦中横（4 字まで横に並べて 1 字の所に入れる）
 //   §§        ← 目印そのものを出したいとき
 // 書式は積み上がる。`§[/bold]` のように `/` を付ければその書式だけを、`§[/]` なら全部を元に戻す
 //
@@ -241,6 +242,7 @@ pub enum ResetTarget {
     Outline,
     SpaceX,
     SpaceY,
+    TateChuYoko,
 }
 
 impl ResetTarget {
@@ -261,6 +263,7 @@ impl ResetTarget {
             "outline" => Self::Outline,
             "spacex" | "sx" => Self::SpaceX,
             "spacey" | "sy" => Self::SpaceY,
+            "tcy" | "tatechuyoko" => Self::TateChuYoko,
             _ => return None,
         })
     }
@@ -312,6 +315,9 @@ pub enum TextFormat {
     SkipPop,
     /// 書式を元に戻す。
     Reset(ResetTarget),
+    /// これ以降の字を縦中横にする（縦書きの時だけ効く）。続く字（4 字まで）を横に並べて 1 字の所に入れる。
+    /// `§[/tcy]`（[`ResetTarget::TateChuYoko`]）で終わる。横書きでは何もしない。
+    TateChuYoko,
 }
 
 impl TextFormat {
@@ -650,6 +656,11 @@ fn parse_code(body: &str, position: usize) -> Result<TextFormat, TextFormatError
 
         "spacey" | "sy" => {
             Ok(TextFormat::SpaceY(number(&arguments, 0, &lowered).map_err(fail)?))
+        }
+
+        "tcy" | "tatechuyoko" => {
+            expect_none(&arguments, &lowered).map_err(fail)?;
+            Ok(TextFormat::TateChuYoko)
         }
 
         "skippush" | "skip" => {
@@ -1193,6 +1204,14 @@ mod tests {
             formats("§[outline 0 0 0 1]"),
             vec![TextFormat::Outline(Color::new(0.0, 0.0, 0.0, 1.0))],
         );
+    }
+
+    #[test]
+    fn tate_chu_yoko_parses_and_resets() {
+        assert_eq!(formats("§[tcy]"), vec![TextFormat::TateChuYoko]);
+        assert_eq!(formats("§[TateChuYoko]"), vec![TextFormat::TateChuYoko]);
+        assert_eq!(formats("§[/tcy]"), vec![TextFormat::Reset(ResetTarget::TateChuYoko)]);
+        assert!(Formatted::parse("§[tcy 2]").is_err(), "縦中横は引数を取らない");
     }
 
     /// `/` は「その書式だけ戻す」。`§[/]` は全部。

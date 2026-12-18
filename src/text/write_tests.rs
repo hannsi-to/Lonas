@@ -37,6 +37,7 @@ fn style(latin: FontId, japanese: FontId) -> TextStyle {
         align: TextAlign::Left,
         bold_weight: 0.03,
         outline_width: 0.05,
+        orientation: Orientation::Horizontal,
     }
 }
 
