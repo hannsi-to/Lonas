@@ -204,6 +204,9 @@ impl GpuContext {
                 required_features: features::REQUIRED_FEATURES,
                 // アトラスの大きさなどをアダプターの上限まで使えるようにする
                 required_limits: adapter.limits(),
+                // wgpu の既定（128〜256 MB）より小さい区画から始め、余りを減らす。CPU から書く区画はこの半分になる
+                // これより小さいと、4K の絵 1 枚（33 MB）が区画に入らず、毎フレームの確保でとても遅くなる（Vulkan の動画で 120 → 47 fps だった）
+                memory_hints: wgpu::MemoryHints::Manual { suballocated_device_memory_block_size: 80 << 20..256 << 20 },
                 ..Default::default()
             })
             .await
@@ -718,7 +721,8 @@ impl GpuContext {
                     }
                 }
             }
-            let recreated = surface.prepare_targets(&self.device, motion_format);
+            let draws_3d = draw.views.iter().any(|view| draw_managers[index_of[&view.manager]].core_ref().dimension == Dimension::Three);
+            let recreated = surface.prepare_targets(&self.device, motion_format, draws_3d);
             let history_valid = !recreated && !surface.history_invalidated;
             let format = surface.format();
             let targets = surface.targets();
@@ -736,7 +740,7 @@ impl GpuContext {
                 let pass_targets = targets.pass_targets(&acquired.view);
                 let depth_attachment = match &manager {
                     Some(manager) if manager.dimension == Dimension::Three => Some(wgpu::RenderPassDepthStencilAttachment {
-                        view: &targets.depth.1,
+                        view: &targets.depth.as_ref().expect("3D を描くサーフェスには深度がある").1,
                         // Reversed-Z のため、奥（0.0）でクリアする（§11 深度バッファ）
                         depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Store }),
                         stencil_ops: None,

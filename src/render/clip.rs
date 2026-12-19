@@ -54,7 +54,7 @@ pub(crate) enum MaskSource<'a> {
 
 // 描画コマンドごとの切り取りの表の番号と、表
 pub(crate) fn build_clips(
-    commands: &[DrawCommand],
+    commands: &[&DrawCommand],
     cameras: &[Option<CameraFrame>],
     camera_slots: &[u32],
     masks: &MaskSource<'_>,

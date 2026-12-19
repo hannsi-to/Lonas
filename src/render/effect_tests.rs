@@ -6,7 +6,7 @@ use crate::config::tests::sample_config;
 use crate::config::{CullMode, FilterMode, LonasConfig};
 use crate::draw::{Camera2D, DrawManager2D, DrawView};
 use crate::gpu::{ColorTargetDraw, ColorTargetId, GpuContext, SurfaceDraw, SurfaceId};
-use crate::instance::Instance2D;
+use crate::instance::{Instance2D, Visibility};
 use crate::math::Vector2f;
 use crate::memory::MemoryUpdateType;
 use crate::object::{AddressMode, Object2D, PaintType, TextureBinding};
@@ -377,4 +377,101 @@ fn fs(in: VertexOut) -> @location(0) vec4<f32> {{ return textureSample(wrong, s,
         bindings.textures.group, bindings.textures.binding,
     );
     assert!(resources.register_shader(&wrong).is_err());
+}
+
+// 色の絵に描く物は、少なければ CPU が番号のリストを書いて直接描き、多ければ（65 個から）Compute を通す。どちらも同じ絵になる
+#[test]
+fn color_targets_draw_visible_instances_with_and_without_compute() {
+    let Some(mut scene) = scene(sample_config()) else { return };
+    let solid = shader(&mut scene, SOLID);
+    let target = scene.gpu.create_color_target(8, 2);
+    let at_x = |x: f32, visibility| Instance2D { position: Vector2f::new(x, 0.0), visibility, ..Instance2D::default() };
+    // 0・1・2 の位置に 3 つ。2 行目は、画面の外に足して 80 個にした物
+    let mut rows = Vec::new();
+
+    for (row, extra) in [(0.0, 0), (1.0, 77)] {
+        let mut object = Object2D::new(&scene.gpu);
+        object.memory_update_type(MemoryUpdateType::Dynamic).paint_type(PaintType::Fill).shader(solid).cull_mode(CullMode::None);
+        object.target(Some(target));
+        let ids = [0.0, 1.0, 2.0].map(|x| object.add_instance(at_x(x, Visibility::Visible)));
+        for _ in 0..extra {
+            object.add_instance(at_x(100.0, Visibility::Visible));
+        }
+        rows.push((object, ids, row));
+    }
+
+    // (動かす前の操作, 赤いはずの x)。行を 1 つずつ描き、前のフレームと描き方が変わっても正しいことも確かめる
+    for (step, expected) in [[0usize, 1, 2].as_slice(), &[0, 2], &[2, 5], &[0, 1, 2]].into_iter().enumerate() {
+        for (object, ids, _) in &mut rows {
+            match step {
+                1 => object.update_instance(ids[1], at_x(1.0, Visibility::Hidden)),
+                2 => object.update_instance(ids[0], at_x(5.0, Visibility::Visible)),
+                3 => {
+                    object.update_instance(ids[0], at_x(0.0, Visibility::Visible));
+                    object.update_instance(ids[1], at_x(1.0, Visibility::Visible));
+                }
+                _ => {}
+            }
+        }
+
+        for (object, _, row) in &mut rows {
+            scene.gpu.begin_frame();
+            quad(object, &mut scene.manager, [0.0, *row, 1.0, 1.0], [0.0; 4], [1.0, 0.0, 0.0, 1.0]);
+            let views = [DrawView::new(&scene.manager)];
+            scene
+                .gpu
+                .end_frame_with_color_targets(&mut scene.resources, &[color_draw(target, &views)], &[], &mut [&mut scene.manager])
+                .unwrap();
+
+            let pixels = scene.gpu.read_color_target(target);
+            let red: Vec<usize> = (0..8).filter(|&x| at(&pixels, 8, x as u32, *row as u32)[0] > 128).collect();
+            assert_eq!(red, expected, "{step} 回目の {row} 行目");
+        }
+    }
+}
+
+// バインドグループを使い回しても、結ぶ絵を替えたフレーム・値だけを替えたフレームで正しい絵になる
+#[test]
+fn changed_bindings_are_not_served_from_the_previous_frame() {
+    let Some(mut scene) = scene(sample_config()) else { return };
+    let copy = shader(&mut scene, COPY);
+    let red = scene.resources.register_texture_rgba(1, 1, &[255, 0, 0, 255]).unwrap();
+    let green = scene.resources.register_texture_rgba(1, 1, &[0, 255, 0, 255]).unwrap();
+    let sources = [red, green].map(|texture| (scene.gpu.create_color_target(2, 2), texture));
+    let mut writers = sources.map(|(target, texture)| {
+        let mut writer = object(&scene, copy);
+        writer.target(Some(target)).bind_texture(0, Some(TextureBinding::new(texture)));
+        writer
+    });
+    let result = scene.gpu.create_color_target(2, 2);
+    let mut reader = object(&scene, copy);
+    reader.target(Some(result));
+
+    // (読む絵の番号, 赤の絵の中身を青に替えるか)
+    for (frame, (which, blue, expected)) in
+        [(0, false, [255, 0, 0]), (0, false, [255, 0, 0]), (1, false, [0, 255, 0]), (0, false, [255, 0, 0]), (0, true, [0, 0, 255])].into_iter().enumerate()
+    {
+        if blue {
+            scene.resources.update_texture_rgba(red, &[0, 0, 255, 255]).unwrap();
+        }
+
+        reader.bind_texture(0, Some(TextureBinding::new(sources[which].0)));
+        scene.gpu.begin_frame();
+        for writer in &mut writers {
+            quad(writer, &mut scene.manager, [0.0, 0.0, 2.0, 2.0], [0.0, 0.0, 1.0, 1.0], [1.0; 4]);
+        }
+        quad(&mut reader, &mut scene.manager, [0.0, 0.0, 2.0, 2.0], [0.0, 0.0, 1.0, 1.0], [1.0; 4]);
+        let views = [DrawView::new(&scene.manager)];
+        scene
+            .gpu
+            .end_frame_with_color_targets(
+                &mut scene.resources,
+                &[color_draw(sources[0].0, &views), color_draw(sources[1].0, &views), color_draw(result, &views)],
+                &[],
+                &mut [&mut scene.manager],
+            )
+            .unwrap();
+
+        assert_near(at(&scene.gpu.read_color_target(result), 2, 0, 0), expected, &format!("{frame} フレーム目"));
+    }
 }

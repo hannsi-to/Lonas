@@ -24,8 +24,9 @@ pub enum ExternalImage {
 }
 
 // import_external_image で包んだ絵。ResourceManager::register_external_texture / update_external_texture に渡す
+// 同じ絵（同じ IOSurface・共有ハンドル）の中身だけを書き換えて使い回すなら、包み直さずに clone を渡せる（§11 外の GPU の絵）
 // 中身は wgpu のテクスチャ 1 つ（元の絵を参照し続ける。写しではない）。Send のため、別のスレッドの ResourceManager にも渡せる
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct ExternalFrame {
     texture: wgpu::Texture,
 }
@@ -38,6 +39,14 @@ impl ExternalFrame {
 
     pub(crate) fn texture(&self) -> &wgpu::Texture {
         &self.texture
+    }
+
+    // 読み終えた絵を、外の API が書ける状態に戻す。DirectX 12 では PRESENT が COMMON（D3D11 と共有する資源の、渡す時の状態）
+    pub(crate) fn release(&self, encoder: &mut wgpu::CommandEncoder) {
+        encoder.transition_resources(
+            std::iter::empty(),
+            std::iter::once(wgpu::TextureTransition { texture: &self.texture, selector: None, state: wgpu::TextureUses::PRESENT }),
+        );
     }
 }
 

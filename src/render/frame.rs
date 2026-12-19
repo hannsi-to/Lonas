@@ -106,11 +106,19 @@ pub(crate) struct FramePlan {
     order_len: u32,
     args_len: u32,
     padded_max: u32,
+    // Compute を使わない描き方（§10 色の絵）の、インスタンス番号のリストと切り取りの番号。None なら Compute が書く
+    direct: Option<DirectOrder>,
+}
+
+#[derive(Default)]
+struct DirectOrder {
+    order: Vec<u32>,
+    clips: Vec<u32>,
 }
 
 // 描画の順と、それぞれの描画の設定（パイプラインのキー以外）
 pub(crate) struct PlanInput<'a> {
-    pub commands: &'a [DrawCommand],
+    pub commands: &'a [&'a DrawCommand],
     pub keys: &'a [Option<PipelineKey>],
     pub camera_slots: &'a [u32],
     // 描画コマンドごとの切り取りの表の番号（§10 切り取り）
@@ -118,6 +126,8 @@ pub(crate) struct PlanInput<'a> {
     // 描画コマンドごとの結び方の番号と、写すか（§10 色の絵）
     pub texture_sets: &'a [Option<u32>],
     pub backdrops: &'a [bool],
+    // 色の絵に描く。すべての物の見えているスロットが分かっていれば、Compute を使わない
+    pub color_target: bool,
 }
 
 impl FramePlan {
@@ -130,7 +140,7 @@ impl FramePlan {
             Dimension::Three => SpaceKind::Instance3D,
         };
         let object_of = |index: usize, flags: u32| {
-            let command = &input.commands[index];
+            let command = input.commands[index];
             let (clip_flag, clip_rect) = match command.clip.rect {
                 Some(rect) => (FLAG_CLIP_RECT, [rect.x, rect.y, rect.right(), rect.bottom()]),
                 None => (0, [0.0; 4]),
@@ -159,7 +169,10 @@ impl FramePlan {
             order_len: 0,
             args_len: 0,
             padded_max: 0,
+            direct: None,
         };
+        let mut direct =
+            (input.color_target && drawable.iter().all(|&i| input.commands[i].visible_slots.is_some())).then(DirectOrder::default);
 
         // 2D と 3D の不透明：Object ごとに引数を 1 つ
         let opaque_order: Vec<usize> = match manager.dimension {
@@ -188,6 +201,13 @@ impl FramePlan {
 
             object.order_base = plan.order_len;
             object.args_index = plan.args_len;
+
+            if let (Some(direct), Some(slots)) = (&mut direct, &input.commands[i].visible_slots) {
+                direct.order.extend(slots.iter().map(|slot| object.instance_base + slot));
+                direct.clips.extend(slots.iter().map(|_| object.clip));
+                object.instance_count = slots.len() as u32;
+            }
+
             plan.order_len += object.instance_count;
             plan.objects.push(object);
 
@@ -204,6 +224,7 @@ impl FramePlan {
         }
 
         plan.has_opaque = !plan.objects.is_empty();
+        plan.direct = direct;
 
         // 3D の半透明：インスタンスごとに引数を 1 つ。Object をまたいで奥から手前へ並べる
         if manager.dimension == Dimension::Three {
@@ -251,6 +272,11 @@ impl FramePlan {
 
     pub(crate) fn is_empty(&self) -> bool {
         self.batches.is_empty()
+    }
+
+    // Compute を使わない描き方なら、まとまりの物ごとの引数（物 1 つに引数 1 つのため、番号は同じ）
+    pub(crate) fn direct_objects(&self, batch: &Batch) -> Option<&[GpuObject]> {
+        self.direct.as_ref().map(|_| &self.objects[batch.args_start as usize..(batch.args_start + batch.args_count) as usize])
     }
 
     // Compute の各ディスパッチの Params。最初の 1 つが cull_compact 用
@@ -321,22 +347,41 @@ fn group_in_first_order<K: std::hash::Hash + Eq>(items: impl Iterator<Item = usi
     groups
 }
 
-// 大きさが足りなければ作り直すバッファ。中身は毎フレーム書き直す
+// 大きさが足りなければ作り直すバッファ。CPU から書く物は、前に書いた中身と違う時だけ書く
 pub(crate) struct GrowBuffer {
     pub buffer: wgpu::Buffer,
+    // 前に write で書いた中身。違う大きさなら長さも違う
+    written: Vec<u8>,
     usage: wgpu::BufferUsages,
     label: &'static str,
 }
 
 impl GrowBuffer {
     fn new(device: &wgpu::Device, label: &'static str, usage: wgpu::BufferUsages) -> Self {
-        Self { buffer: create(device, label, 256, usage), usage, label }
+        Self { buffer: create(device, label, 256, usage), written: Vec::new(), usage, label }
     }
 
     pub(crate) fn ensure(&mut self, device: &wgpu::Device, size: u64) {
         if self.buffer.size() < size {
             self.buffer = create(device, self.label, size.next_power_of_two(), self.usage);
+            self.written.clear();
         }
+    }
+
+    // 大きさを用意して書く。前に書いた中身と同じなら何もしない（描き先の数だけ毎フレーム転送しないように）
+    pub(crate) fn write(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, bytes: &[u8]) {
+        self.ensure(device, bytes.len() as u64);
+
+        if self.written != bytes {
+            queue.write_buffer(&self.buffer, 0, bytes);
+            self.written.clear();
+            self.written.extend_from_slice(bytes);
+        }
+    }
+
+    // GPU が中身を書き換える時に呼ぶ。次の write は必ず書く
+    fn forget(&mut self) {
+        self.written.clear();
     }
 }
 
@@ -362,6 +407,9 @@ pub(crate) struct DrawResources {
     // bind_texture の結び方ごとの表（§10 何枚かのテクスチャ）。256 バイトずつ
     pub texture_info: GrowBuffer,
     pub(crate) last_camera_bytes: Vec<u8>,
+    // 前のフレームのバインドグループ。つなぐ物が同じ間は使い回す
+    cull_bind_group: CachedBindGroups,
+    pub user_bind_groups: HashMap<(ShaderId, Option<u32>), CachedBindGroups>,
     // テストで、そのフレームのまとまり（引数の先頭と数）を確かめる
     #[cfg(test)]
     pub last_batches: Vec<(u32, u32)>,
@@ -375,19 +423,80 @@ impl DrawResources {
             objects: GrowBuffer::new(device, "Lonas objects", U::STORAGE | U::COPY_DST),
             cameras: GrowBuffer::new(device, "Lonas cameras", U::UNIFORM | U::COPY_DST),
             camera_culls: GrowBuffer::new(device, "Lonas camera culls", U::STORAGE | U::COPY_DST),
-            order: GrowBuffer::new(device, "Lonas instance order", U::STORAGE),
+            order: GrowBuffer::new(device, "Lonas instance order", U::STORAGE | U::COPY_DST),
             args: GrowBuffer::new(device, "Lonas draw args", U::STORAGE | U::INDIRECT | U::COPY_SRC),
             keys: GrowBuffer::new(device, "Lonas sort keys", U::STORAGE),
             values: GrowBuffer::new(device, "Lonas sort values", U::STORAGE),
             params: GrowBuffer::new(device, "Lonas cull params", U::UNIFORM | U::COPY_DST),
             previous_cameras: GrowBuffer::new(device, "Lonas previous cameras", U::UNIFORM | U::COPY_DST),
             clips: GrowBuffer::new(device, "Lonas clips", U::STORAGE | U::COPY_DST),
-            instance_clips: GrowBuffer::new(device, "Lonas instance clips", U::STORAGE),
+            instance_clips: GrowBuffer::new(device, "Lonas instance clips", U::STORAGE | U::COPY_DST),
             texture_info: GrowBuffer::new(device, "Lonas texture info", U::UNIFORM | U::COPY_DST),
             last_camera_bytes: Vec::new(),
+            cull_bind_group: CachedBindGroups::default(),
+            user_bind_groups: HashMap::new(),
             #[cfg(test)]
             last_batches: Vec::new(),
         }
+    }
+}
+
+// つなぐ物（バッファ・画像・サンプラー）と、それで作ったバインドグループ
+#[derive(Default)]
+pub(crate) struct CachedBindGroups {
+    bound: Vec<BoundResource>,
+    groups: Vec<wgpu::BindGroup>,
+    // 最後に使ったフレーム
+    pub last_used: u64,
+}
+
+#[derive(Debug)]
+enum BoundResource {
+    Buffer(wgpu::Buffer, u64, Option<wgpu::BufferSize>),
+    View(wgpu::TextureView),
+    Sampler(wgpu::Sampler),
+}
+
+impl BoundResource {
+    fn new(resource: &wgpu::BindingResource<'_>) -> Self {
+        match resource {
+            wgpu::BindingResource::Buffer(binding) => Self::Buffer(binding.buffer.clone(), binding.offset, binding.size),
+            wgpu::BindingResource::TextureView(view) => Self::View((*view).clone()),
+            wgpu::BindingResource::Sampler(sampler) => Self::Sampler((*sampler).clone()),
+            other => unreachable!("Lonas がつながない種類です: {other:?}"),
+        }
+    }
+
+    // wgpu の資源の比較は、同じ資源を指すか（中身は比べない）
+    fn is(&self, resource: &wgpu::BindingResource<'_>) -> bool {
+        match (self, resource) {
+            (Self::Buffer(buffer, offset, size), wgpu::BindingResource::Buffer(binding)) => {
+                buffer == binding.buffer && *offset == binding.offset && *size == binding.size
+            }
+            (Self::View(view), wgpu::BindingResource::TextureView(other)) => view == *other,
+            (Self::Sampler(sampler), wgpu::BindingResource::Sampler(other)) => sampler == *other,
+            _ => false,
+        }
+    }
+}
+
+impl CachedBindGroups {
+    // つなぐ物が前と同じなら前のバインドグループを、違えば create で作った物を返す。resources の並びは毎回同じこと
+    pub(crate) fn get<'a>(
+        &mut self,
+        resources: &[wgpu::BindingResource<'a>],
+        frame: u64,
+        create: impl FnOnce(&[wgpu::BindingResource<'a>]) -> Vec<wgpu::BindGroup>,
+    ) -> Vec<wgpu::BindGroup> {
+        let same = self.bound.len() == resources.len() && self.bound.iter().zip(resources).all(|(bound, resource)| bound.is(resource));
+
+        if !same {
+            self.groups = create(resources);
+            self.bound = resources.iter().map(BoundResource::new).collect();
+        }
+
+        self.last_used = frame;
+        self.groups.clone()
     }
 }
 
@@ -409,6 +518,7 @@ pub(crate) fn record_compute(
     instance_buffer: &wgpu::Buffer,
     dimension: Dimension,
     strides: &Strides,
+    frame: u64,
 ) {
     // カメラ：描画用（uniform、動的オフセット）と視界の判定用
     let mut camera_bytes = vec![0u8; cameras.len() * strides.camera as usize];
@@ -425,6 +535,19 @@ pub(crate) fn record_compute(
         }
     }
 
+    // 前のフレームのカメラ。初めてのフレームは現在と同じ
+    let previous = if resources.last_camera_bytes.len() == camera_bytes.len() { &resources.last_camera_bytes } else { &camera_bytes };
+    resources.previous_cameras.write(device, queue, previous);
+    resources.cameras.write(device, queue, &camera_bytes);
+    resources.last_camera_bytes = camera_bytes;
+
+    // 色の絵の少ない物は、番号のリストを CPU が書き、Compute も間接描画も使わない（§10 色の絵）
+    if let Some(direct) = &plan.direct {
+        resources.order.write(device, queue, bytemuck::cast_slice(&direct.order));
+        resources.instance_clips.write(device, queue, bytemuck::cast_slice(&direct.clips));
+        return;
+    }
+
     let params = plan.params(dimension);
     let mut params_bytes = vec![0u8; params.len().max(1) * strides.params as usize];
 
@@ -433,48 +556,37 @@ pub(crate) fn record_compute(
         params_bytes[start..start + size_of::<GpuParams>()].copy_from_slice(bytemuck::bytes_of(param));
     }
 
-    resources.objects.ensure(device, (plan.objects.len() * size_of::<GpuObject>()) as u64);
-    resources.cameras.ensure(device, camera_bytes.len() as u64);
-    resources.camera_culls.ensure(device, (culls.len() * size_of::<GpuCameraCull>()) as u64);
     resources.order.ensure(device, plan.order_len as u64 * 4);
     resources.instance_clips.ensure(device, plan.order_len as u64 * 4);
+    resources.order.forget();
+    resources.instance_clips.forget();
     resources.args.ensure(device, plan.args_len as u64 * ARGS_SIZE);
     resources.keys.ensure(device, plan.padded_max as u64 * 4);
     resources.values.ensure(device, plan.padded_max as u64 * 4);
-    resources.params.ensure(device, params_bytes.len() as u64);
+    resources.objects.write(device, queue, bytemuck::cast_slice(&plan.objects));
+    resources.camera_culls.write(device, queue, bytemuck::cast_slice(&culls));
+    resources.params.write(device, queue, &params_bytes);
 
-    queue.write_buffer(&resources.objects.buffer, 0, bytemuck::cast_slice(&plan.objects));
-    queue.write_buffer(&resources.cameras.buffer, 0, &camera_bytes);
+    let bound = [
+        resources.objects.buffer.as_entire_binding(),
+        instance_buffer.as_entire_binding(),
+        resources.camera_culls.buffer.as_entire_binding(),
+        resources.order.buffer.as_entire_binding(),
+        resources.args.buffer.as_entire_binding(),
+        resources.keys.buffer.as_entire_binding(),
+        resources.values.buffer.as_entire_binding(),
+        wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+            buffer: &resources.params.buffer,
+            offset: 0,
+            size: wgpu::BufferSize::new(size_of::<GpuParams>() as u64),
+        }),
+        resources.instance_clips.buffer.as_entire_binding(),
+    ];
+    let bind_group = resources.cull_bind_group.get(&bound, frame, |bound| {
+        let entries: Vec<_> =
+            bound.iter().enumerate().map(|(binding, resource)| wgpu::BindGroupEntry { binding: binding as u32, resource: resource.clone() }).collect();
 
-    // 前のフレームのカメラ。初めてのフレームは現在と同じ
-    let previous = if resources.last_camera_bytes.len() == camera_bytes.len() { &resources.last_camera_bytes } else { &camera_bytes };
-    resources.previous_cameras.ensure(device, previous.len() as u64);
-    queue.write_buffer(&resources.previous_cameras.buffer, 0, previous);
-    resources.last_camera_bytes = camera_bytes;
-    queue.write_buffer(&resources.camera_culls.buffer, 0, bytemuck::cast_slice(&culls));
-    queue.write_buffer(&resources.params.buffer, 0, &params_bytes);
-
-    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("Lonas cull"),
-        layout: &culling.layout,
-        entries: &[
-            entry(0, &resources.objects.buffer),
-            entry(1, instance_buffer),
-            entry(2, &resources.camera_culls.buffer),
-            entry(3, &resources.order.buffer),
-            entry(4, &resources.args.buffer),
-            entry(5, &resources.keys.buffer),
-            entry(6, &resources.values.buffer),
-            wgpu::BindGroupEntry {
-                binding: 7,
-                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                    buffer: &resources.params.buffer,
-                    offset: 0,
-                    size: wgpu::BufferSize::new(size_of::<GpuParams>() as u64),
-                }),
-            },
-            entry(8, &resources.instance_clips.buffer),
-        ],
+        vec![device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("Lonas cull"), layout: &culling.layout, entries: &entries })]
     });
 
     let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("Lonas cull"), timestamp_writes: None });
@@ -492,13 +604,9 @@ pub(crate) fn record_compute(
         }
 
         pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &bind_group, &[(i as u64 * strides.params) as u32]);
+        pass.set_bind_group(0, &bind_group[0], &[(i as u64 * strides.params) as u32]);
         pass.dispatch_workgroups(workgroups, 1, 1);
     }
-}
-
-fn entry(binding: u32, buffer: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
-    wgpu::BindGroupEntry { binding, resource: buffer.as_entire_binding() }
 }
 
 // 描画コマンドのパイプラインのキー。シェーダーが未指定なら None（描かない）
