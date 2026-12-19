@@ -102,6 +102,8 @@ pub(crate) struct DrawCommand {
     pub instance: GpuAllocation,
     pub index_count: u32,
     pub instance_count: u32,
+    // 見えているスロットの番号。色の絵に描く、インスタンスの少ない物だけ（§10 色の絵：Compute を使わない描き方）
+    pub visible_slots: Option<Vec<u32>>,
     pub settings: DrawSettings,
     // 視界の判定に使う、ローカル空間の境界（中心 xyz と半径。§10 視界の判定に使う大きさ）
     pub bounds: [f32; 4],

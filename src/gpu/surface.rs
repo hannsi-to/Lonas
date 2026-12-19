@@ -231,9 +231,9 @@ impl SurfaceState {
     }
 
     // 描画先の大きさ・アンチエイリアスの方式に合わせて、深度バッファなどを用意する。作り直したら true（TAA の履歴がない）
-    pub(crate) fn prepare_targets(&mut self, device: &wgpu::Device, motion_format: MotionVectorFormat) -> bool {
+    pub(crate) fn prepare_targets(&mut self, device: &wgpu::Device, motion_format: MotionVectorFormat, draws_3d: bool) -> bool {
         let format = self.format();
-        FrameTargets::ensure(&mut self.targets, device, self.current_size, self.anti_aliasing, format, motion_format)
+        FrameTargets::ensure(&mut self.targets, device, self.current_size, self.anti_aliasing, format, motion_format, draws_3d)
     }
 
     pub(crate) fn targets(&mut self) -> &mut FrameTargets {

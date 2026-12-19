@@ -15,6 +15,9 @@ use crate::memory::{GpuAllocation, ManagerId, MemoryUpdateType};
 use crate::resource::{ShaderId, TextureId};
 use crate::vertex::{Vertex, VertexLayout};
 
+// 色の絵に描く物で、見えているスロットを CPU が数えるインスタンスの数の上限（§10 色の絵）。多い物は Compute に任せる
+const MAX_DIRECT_INSTANCES: usize = 64;
+
 // 頂点の要素をどこまで使ったか（§10 頂点の並び方の警告）。0 以外の値がある要素を使ったとみなす
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum VertexElements {
@@ -412,6 +415,7 @@ impl<I: InstanceData> ObjectCore<I> {
             instance: allocations.instance.handle,
             index_count: self.indices.len() as u32,
             instance_count: self.instances.len() as u32,
+            visible_slots: (context.effect.target.is_some() && self.instances.len() <= MAX_DIRECT_INSTANCES).then(|| self.instances.visible_slots()),
             settings: DrawSettings {
                 shader: self.shader,
                 texture: self.texture,

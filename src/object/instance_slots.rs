@@ -86,6 +86,8 @@ pub(crate) trait InstanceData: Copy {
     // インスタンスを置くメモリ空間
     const SPACE: crate::draw::SpaceKind;
 
+    fn is_visible(&self) -> bool;
+
     fn with_visibility(self, visibility: Visibility) -> Self;
 
     // texture_slot / uniform_index を付け足して dst に書く。dst の大きさは GPU_SIZE
@@ -95,6 +97,10 @@ pub(crate) trait InstanceData: Copy {
 impl InstanceData for Instance2D {
     const GPU_SIZE: usize = crate::wgsl::INSTANCE_2D_SIZE as usize;
     const SPACE: crate::draw::SpaceKind = crate::draw::SpaceKind::Instance2D;
+
+    fn is_visible(&self) -> bool {
+        self.visibility != Visibility::Hidden
+    }
 
     fn with_visibility(self, visibility: Visibility) -> Self {
         Self { visibility, ..self }
@@ -108,6 +114,10 @@ impl InstanceData for Instance2D {
 impl InstanceData for Instance3D {
     const GPU_SIZE: usize = crate::wgsl::INSTANCE_3D_SIZE as usize;
     const SPACE: crate::draw::SpaceKind = crate::draw::SpaceKind::Instance3D;
+
+    fn is_visible(&self) -> bool {
+        self.visibility != Visibility::Hidden
+    }
 
     fn with_visibility(self, visibility: Visibility) -> Self {
         Self { visibility, ..self }
@@ -202,6 +212,11 @@ impl<I: InstanceData> InstanceSlots<I> {
 
     pub(crate) fn slots(&self) -> &[I] {
         &self.slots
+    }
+
+    // 見えているスロットの番号（小さい順）
+    pub(crate) fn visible_slots(&self) -> Vec<u32> {
+        (0..).zip(&self.slots).filter(|(_, instance)| instance.is_visible()).map(|(slot, _)| slot).collect()
     }
 
     // そのフレームで変わった範囲を取り出す（転送したら空にする）

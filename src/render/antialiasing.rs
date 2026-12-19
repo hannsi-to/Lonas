@@ -23,7 +23,8 @@ type Target = (wgpu::Texture, wgpu::TextureView);
 // サーフェスごとの描画先。大きさ・方式・フォーマットが変わったら作り直す（§11 実行中の切り替え）
 pub(crate) struct FrameTargets {
     key: (u32, u32, AntiAliasing, wgpu::TextureFormat),
-    pub depth: Target,
+    // 3D を描くか、TAA を使う時だけ持つ（§11 深度バッファ）
+    pub depth: Option<Target>,
     msaa_color: Option<Target>,
     intermediate: Option<Target>,
     pub motion: Option<Target>,
@@ -47,29 +48,31 @@ impl FrameTargets {
         anti_aliasing: AntiAliasing,
         format: wgpu::TextureFormat,
         motion_format: MotionVectorFormat,
+        draws_3d: bool,
     ) -> bool {
         let key = (size.0.max(1), size.1.max(1), anti_aliasing, format);
-
-        if targets.as_ref().is_some_and(|targets| targets.key == key) {
-            return false;
-        }
-
         let (width, height) = (key.0, key.1);
         let samples = sample_count(anti_aliasing);
         let texture = |label, format, samples, usage| create(device, label, width, height, format, samples, usage);
         let attachment = wgpu::TextureUsages::RENDER_ATTACHMENT;
+
+        if let Some(targets) = targets.as_mut().filter(|targets| targets.key == key) {
+            if draws_3d && targets.depth.is_none() {
+                targets.depth = Some(texture("Lonas depth", DEPTH_FORMAT, samples, attachment));
+            }
+
+            return false;
+        }
+
         let sampled = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
         let is_taa = anti_aliasing == AntiAliasing::Taa;
 
         *targets = Some(FrameTargets {
             key,
             // TAA は深度を読み、次のフレーム用にコピーする
-            depth: texture(
-                "Lonas depth",
-                DEPTH_FORMAT,
-                samples,
-                if is_taa { sampled | wgpu::TextureUsages::COPY_SRC } else { attachment },
-            ),
+            depth: (is_taa || draws_3d).then(|| {
+                texture("Lonas depth", DEPTH_FORMAT, samples, if is_taa { sampled | wgpu::TextureUsages::COPY_SRC } else { attachment })
+            }),
             msaa_color: (samples > 1).then(|| texture("Lonas msaa", format, samples, attachment)),
             intermediate: matches!(anti_aliasing, AntiAliasing::Fxaa | AntiAliasing::Taa)
                 .then(|| texture("Lonas intermediate", format, 1, sampled)),
@@ -234,6 +237,7 @@ impl PostProcess {
         let Some((_, intermediate)) = &targets.intermediate else { return };
 
         if let Some(history) = &targets.history {
+            let current_depth = &targets.depth.as_ref().expect("TAA の描画先には深度がある").0;
             let (motion, previous_depth) = (&targets.motion.as_ref().unwrap().1, &targets.previous_depth.as_ref().unwrap());
             let (read, write) = (&history[targets.history_index].1, &history[1 - targets.history_index].1);
             let params = TaaParams {
@@ -257,7 +261,7 @@ impl PostProcess {
             let depth_view = |texture: &wgpu::Texture| {
                 texture.create_view(&wgpu::TextureViewDescriptor { aspect: wgpu::TextureAspect::DepthOnly, ..Default::default() })
             };
-            let depth = depth_view(&targets.depth.0);
+            let depth = depth_view(current_depth);
             let previous = depth_view(&previous_depth.0);
             let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("Lonas taa"),
@@ -280,9 +284,9 @@ impl PostProcess {
 
             // 5. 保存：現在の深度を次のフレーム用にコピーし、履歴を入れ替える
             encoder.copy_texture_to_texture(
-                targets.depth.0.as_image_copy(),
+                current_depth.as_image_copy(),
                 previous_depth.0.as_image_copy(),
-                targets.depth.0.size(),
+                current_depth.size(),
             );
             targets.history_index = 1 - targets.history_index;
         } else {

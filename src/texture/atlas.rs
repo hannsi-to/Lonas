@@ -34,6 +34,8 @@ pub(crate) struct Atlas {
     growth_factor: f32,
     texture: wgpu::Texture,
     view: wgpu::TextureView,
+    // レイヤーごとの画像（bind_texture 用）。初めて要る時に作る
+    layer_views: HashMap<u32, wgpu::TextureView>,
     sampler: wgpu::Sampler,
     // テクスチャの番号 → アトラス上の範囲とレイヤー（§11 UV の変換）
     rects: wgpu::Buffer,
@@ -69,6 +71,7 @@ impl Atlas {
             mip_level_count: atlas.mip_level_count,
             growth_factor: config.dynamic_growth_factor,
             view: array_view(&texture),
+            layer_views: HashMap::new(),
             texture,
             sampler,
             rects: create_rects(device, 64),
@@ -158,6 +161,7 @@ impl Atlas {
             }
             TextureContents::External(frame) => {
                 self.blit.copy(device, &mut encoder, &self.texture, frame.texture(), placement);
+                frame.release(&mut encoder);
                 // 次に替えるか解除するまで持つ（使う側との約束）
                 self.sources.insert(slot, frame.texture().clone());
             }
@@ -223,15 +227,22 @@ impl Atlas {
         self.mip_level_count
     }
 
-    // 1 つのレイヤーだけの画像（bind_texture で読む、§10 何枚かのテクスチャ）。アトラスを作り直すと古くなるため、フレームごとに作る
-    pub(crate) fn layer_view(&self, layer: u32) -> wgpu::TextureView {
-        self.texture.create_view(&wgpu::TextureViewDescriptor {
-            label: Some("Lonas atlas layer"),
-            dimension: Some(wgpu::TextureViewDimension::D2),
-            base_array_layer: layer,
-            array_layer_count: Some(1),
-            ..Default::default()
-        })
+    // 1 つのレイヤーだけの画像（bind_texture で読む、§10 何枚かのテクスチャ）。アトラスを作り直すまで同じ物を返す
+    pub(crate) fn layer_view(&mut self, layer: u32) -> wgpu::TextureView {
+        let texture = &self.texture;
+
+        self.layer_views
+            .entry(layer)
+            .or_insert_with(|| {
+                texture.create_view(&wgpu::TextureViewDescriptor {
+                    label: Some("Lonas atlas layer"),
+                    dimension: Some(wgpu::TextureViewDimension::D2),
+                    base_array_layer: layer,
+                    array_layer_count: Some(1),
+                    ..Default::default()
+                })
+            })
+            .clone()
     }
 
     #[cfg(test)]
@@ -291,6 +302,7 @@ impl Atlas {
         queue.submit([encoder.finish()]);
         self.view = array_view(&texture);
         self.texture = texture;
+        self.layer_views.clear();
     }
 }
 

@@ -1378,7 +1378,7 @@ end_frame（2D の DrawManager）
 - 2D は深度を使わず描いた順に上書きする（§10 深度バッファとクリア）ため、同じ `Object*` の中でもスロットの順を保つ。累積和で詰めれば順番は変わらない
 - `culling_2d` が false でも、Hidden を省くためにこのパスは通す
 - ユーザーのシェーダーは 3D と同じく `instances[instance_order[instance_index]]` で読む
-- 却下案：Compute を使わず CPU がリストを作る（視界の外を省く場合、カメラが動くたびに CPU で全インスタンスを判定することになる）
+- 却下案：Compute を使わず CPU がリストを作る（視界の外を省く場合、カメラが動くたびに CPU で全インスタンスを判定することになる）。ただし、色の絵に描く少ない物だけは CPU が作る（§10 色の絵）
 
 #### 段階 6 で決めた描画の細部
 
@@ -1626,6 +1626,11 @@ pub enum AddressMode { ClampToEdge, Repeat, MirrorRepeat }
 - **ここまで描いた物の写し：**`backdrop(Some(i))` の物は、描く直前の描き先の中身を写した絵を i 番で読む（`bind_texture` の i 番より先）。Lonas はその物の前で描画のパスを区切り、`copy_texture_to_texture` で写す。写す物ごとに 1 回の DrawCall になる
   - **決定：写せるのは色の絵だけ。**サーフェスの描き先は MSAA・FXAA・TAA で形が違い、画面の絵はコピーの元にできないことがあるため。サーフェスでは透明な黒を読み、警告する。後ろを読む効果は、場面を色の絵に描いてからサーフェスへ写す
   - 写しの絵は色の絵ごとに 1 枚（初めて要る時に作る）
+- **決定：インスタンスの少ない物だけを描く色の絵は、Compute も間接描画も使わない。**効果のパスは「四角 1 つ」がほとんどで、1 フレームに何十枚も描く。1 枚ごとに Compute のパスと間接描画を記録すると、CPU の時間のほとんどがそれになる（wgpu は間接描画の引数を確かめる Compute のパスも足す。DirectX 12 では `instance_index` を正しくするのに要るため、切れない）
+  - その色の絵に描く物が、すべてインスタンス 64 個（`MAX_DIRECT_INSTANCES`）まで、の時に使う。1 つでも多い物があれば、その色の絵は今までどおり Compute を通す
+  - CPU が、見えているスロットの番号を「インスタンス番号のリスト」と切り取りの番号に書き、`draw_indexed` で物ごとに描く。シェーダーから見える約束は変わらない
+  - `culling_2d` が true でも、視界の外は省かない（絵は同じ。ラスタライザーが捨てる）
+- **毎フレームの用意は、変わった所だけ行う。**（サーフェスも同じ）描き先ごとのバッファは前に書いた中身と比べ、違う時だけ転送する。バインドグループは、つなぐ資源がすべて前のフレームと同じなら使い回し、使わなかった物はそのフレームで捨てる
 - バインディング：`BindingConfig::textures` から続けて 17 個（+0〜7：`texture_2d<f32>`、+8〜15：`sampler`、+16：`var<uniform>` の `array<LonasTextureInfo, 8>`、256 バイト）。宣言と関数は `lonas::wgsl::textures(&bindings)` が作る
 
 ```wgsl
@@ -1896,6 +1901,9 @@ object.texture(texture);                                            // 貼る所
 - **絵を持つ期間：**Lonas は渡された絵を、次にそのテクスチャの中身を替えるか解除するまで持つ（`ExternalFrame` の中の wgpu のテクスチャが元の絵を参照する）。写しは作らない
   - 使う側は、絵を `update_external_texture` に渡した後、**その後の `end_frame` が返るまで、絵の中身を書き換えない**。Lonas が絵を読むのは `end_frame` の中で送る GPU の命令の中のため。動画なら、前のフレームの絵（CVPixelBuffer など）を 1 フレーム多く持っておけばよい
   - Windows では、D3D11 側の書き込み（Media Foundation のデコード・コピー）が GPU で終わってから `update_external_texture` を呼ぶ（キー付きミューテックスなどの同期は Lonas は行わない）
+- **同じ絵の使い回し：**`ExternalFrame` は `Clone`。使う側が同じ共有テクスチャ（IOSurface）の中身だけを書き換えて使い回すなら、初めに包んだ物を持っておき、毎回 clone を渡せる。DirectX 12 では `OpenSharedHandle` を毎フレーム呼ぶと、Windows が数えるプロセスの GPU メモリが増え続ける（実際のメモリは増えない）
+  - Lonas は写した後、絵を `COMMON` の状態に戻す（D3D11 と共有する資源を相手に渡す時の状態。wgpu では `TextureUses::PRESENT`）
+  - 包んだ物は、包んだ `GpuContext` でだけ使える
 - 同じフレームに何度替えても写すのは 1 回で、最後に渡した絵を使う（`update_texture_rgba` と同じ）。前に渡した `ExternalFrame` は手放す
 - `ExternalFrame` は `Send`。`ExternalImage` は生のポインターを持つため `Send` ではない（包むのは `GpuContext` のあるスレッドで行う）
 - 使う側の型（objc2・windows クレート）を公開の型に出さない。生のポインターで受けるため、使う側はどの版の objc2・windows を使っていてもよい
@@ -2646,7 +2654,7 @@ gpu.set_anti_aliasing(surface_id, AntiAliasing::Taa)?;
 | 深度の向き | **Reversed-Z**（手前を 1.0、奥を 0.0） | 浮動小数点の精度が奥で落ちる問題を打ち消し、遠くのちらつき（Z ファイティング）を大幅に減らせる。`Camera3D` の投影行列と比較関数（`Greater`）を合わせるだけで、追加の負担はない |
 | 持ち方 | サーフェスごとに 1 つ。同じサーフェスの `DrawManager3D` 間で共有し、各 `DrawManager3D` の最初にクリア（§10） | `DrawManager3D` ごとに持つよりメモリが少ない |
 | リサイズ時 | `resize()` では大きさを記録するだけにし、次のフレームで大きさが変わっていれば作り直す（サーフェスは `begin_frame`、深度バッファは `end_frame` で描く前） | 1 フレームにリサイズのイベントが何度来ても、作り直しは 1 回で済む |
-| 2D | 持たない（§10） | |
+| 2D | 持たない（§10）。3D を描かず TAA も使わないサーフェスには作らない（初めて 3D を描く時に作る） | 2D だけの窓で、画面の大きさ × サンプル数の絵が無駄になるため |
 
 ---
 

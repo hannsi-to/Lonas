@@ -12,7 +12,7 @@ mod effect_tests;
 use std::collections::{HashMap, HashSet};
 
 use crate::config::{BindingConfig, BindingSlot, LonasConfig};
-use crate::draw::{CameraFrame, Dimension, DrawManagerCore, HeapRequest, SpaceKind};
+use crate::draw::{CameraFrame, Dimension, DrawCommand, DrawManagerCore, HeapRequest, SpaceKind};
 use crate::gpu::DrawTarget;
 use crate::gpu::color_target::ColorTargetEntry;
 use crate::gpu::heap::Heap;
@@ -236,7 +236,7 @@ impl Renderer {
         manager: &mut DrawManagerCore,
         destination: DrawTarget,
         cameras: &[Option<CameraFrame>],
-        camera_slots: &[u32],
+        all_camera_slots: &[u32],
         target: TargetFormat,
         target_size: (u32, u32),
         clip: ClipContext<'_>,
@@ -274,27 +274,31 @@ impl Renderer {
             DrawTarget::Color(id) => Some(id),
             DrawTarget::Surface(_) => None,
         };
-        let keys: Vec<_> = manager
-            .draw_commands
-            .iter()
-            .zip(&shaders)
-            .map(|(command, &shader)| match command.effect.target == color_destination {
-                true => frame::pipeline_key(command, manager, shader, target),
-                false => None,
-            })
-            .collect();
-        let (clip_indices, clip_table) = clip::build_clips(&manager.draw_commands, cameras, camera_slots, &clip.masks, &mut self.warned_clip);
-        let (texture_sets, backdrops, sets, set_infos) = self.build_texture_sets(device, resources, manager, &keys, destination, effects);
+        let mut commands = Vec::new();
+        let mut keys = Vec::new();
+        let mut camera_slots = Vec::new();
+
+        for ((command, &shader), &slot) in manager.draw_commands.iter().zip(&shaders).zip(all_camera_slots) {
+            if command.effect.target == color_destination {
+                commands.push(command);
+                keys.push(frame::pipeline_key(command, manager, shader, target));
+                camera_slots.push(slot);
+            }
+        }
+
+        let (clip_indices, clip_table) = clip::build_clips(&commands, cameras, &camera_slots, &clip.masks, &mut self.warned_clip);
+        let (texture_sets, backdrops, sets, set_infos) = self.build_texture_sets(device, resources, &commands, &keys, destination, effects);
         let plan = FramePlan::build(
             manager,
             heap,
             PlanInput {
-                commands: &manager.draw_commands,
+                commands: &commands,
                 keys: &keys,
-                camera_slots,
+                camera_slots: &camera_slots,
                 clip_indices: &clip_indices,
                 texture_sets: &texture_sets,
                 backdrops: &backdrops,
+                color_target: color_destination.is_some(),
             },
         );
 
@@ -326,9 +330,8 @@ impl Renderer {
         let layout_space = SpaceKind::Vertex(manager.layout);
         let resources = manager.surface_resources(device, destination, frame);
 
-        frame::record_compute(device, queue, encoder, &self.culling, resources, &plan, cameras, instance_buffer, dimension, &self.strides);
-        resources.clips.ensure(device, (clip_table.len() * size_of::<clip::GpuClip>()) as u64);
-        queue.write_buffer(&resources.clips.buffer, 0, bytemuck::cast_slice(&clip_table));
+        frame::record_compute(device, queue, encoder, &self.culling, resources, &plan, cameras, instance_buffer, dimension, &self.strides, frame);
+        resources.clips.write(device, queue, bytemuck::cast_slice(&clip_table));
 
         #[cfg(test)]
         {
@@ -345,19 +348,37 @@ impl Renderer {
                 })
                 .collect();
 
-            resources.texture_info.ensure(device, bytes.len() as u64);
-            queue.write_buffer(&resources.texture_info.buffer, 0, &bytes);
+            resources.texture_info.write(device, queue, &bytes);
         }
 
         let mut user_bind_groups = HashMap::new();
         let masks_view = clip.masks_view.unwrap_or(&self.empty_masks);
 
+        // 前のフレームの物。つなぐ物が同じ間は使い回し、このフレームに使わなかった物は捨てる
+        let mut cached = std::mem::take(&mut resources.user_bind_groups);
+
         for batch in &plan.batches {
-            user_bind_groups.entry((batch.key.shader, batch.texture_set)).or_insert_with(|| {
+            let key = (batch.key.shader, batch.texture_set);
+
+            user_bind_groups.entry(key).or_insert_with(|| {
                 let set = batch.texture_set.map(|index| (&sets[index as usize], index));
-                self.user_bind_groups(device, resources, heap, instance_space, manager_id, batch.key.shader, masks_view, set)
+                self.user_bind_groups(
+                    device,
+                    resources,
+                    cached.entry(key).or_default(),
+                    heap,
+                    instance_space,
+                    manager_id,
+                    batch.key.shader,
+                    masks_view,
+                    set,
+                    frame,
+                )
             });
         }
+
+        cached.retain(|_, groups| groups.last_used == frame);
+        resources.user_bind_groups = cached;
 
         Some(PreparedDraw { plan, layout_space, target: destination, user_bind_groups, scissors })
     }
@@ -413,7 +434,18 @@ impl Renderer {
                 pass.set_bind_group(group as u32, bind_group, &offsets);
             }
 
-            pass.multi_draw_indexed_indirect(&resources.args.buffer, frame::args_offset(batch.args_start), batch.args_count);
+            let Some(objects) = prepared.plan.direct_objects(batch) else {
+                pass.multi_draw_indexed_indirect(&resources.args.buffer, frame::args_offset(batch.args_start), batch.args_count);
+                continue;
+            };
+
+            for object in objects.iter().filter(|object| object.instance_count > 0) {
+                pass.draw_indexed(
+                    object.first_index..object.first_index + object.index_count,
+                    object.base_vertex,
+                    object.order_base..object.order_base + object.instance_count,
+                );
+            }
         }
     }
 
@@ -500,12 +532,14 @@ impl Renderer {
         &self,
         device: &wgpu::Device,
         resources: &DrawResources,
+        cached: &mut frame::CachedBindGroups,
         heap: &Heap,
         instance_space: SpaceKind,
         manager: ManagerId,
         shader: ShaderId,
         masks: &wgpu::TextureView,
         set: Option<(&TextureSet, u32)>,
+        frame: u64,
     ) -> Vec<wgpu::BindGroup> {
         let instances = heap.buffer(instance_space).expect("インスタンスのヒープがありません");
         // 前のフレームのインスタンス。TAA を使わないフレームは写していないため、現在と同じもの
@@ -563,19 +597,24 @@ impl Renderer {
 
         all.push((b.texture_slot(16), wgpu::BindingResource::Buffer(info)));
 
-        self.user_layouts
-            .iter()
-            .enumerate()
-            .map(|(group, layout)| {
-                let entries: Vec<wgpu::BindGroupEntry> = all
-                    .iter()
-                    .filter(|(slot, _)| slot.group == group as u32)
-                    .map(|(slot, resource)| wgpu::BindGroupEntry { binding: slot.binding, resource: resource.clone() })
-                    .collect();
+        let (slots, bound): (Vec<BindingSlot>, Vec<wgpu::BindingResource>) = all.into_iter().unzip();
 
-                device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("Lonas user"), layout, entries: &entries })
-            })
-            .collect()
+        cached.get(&bound, frame, |bound| {
+            self.user_layouts
+                .iter()
+                .enumerate()
+                .map(|(group, layout)| {
+                    let entries: Vec<wgpu::BindGroupEntry> = slots
+                        .iter()
+                        .zip(bound)
+                        .filter(|(slot, _)| slot.group == group as u32)
+                        .map(|(slot, resource)| wgpu::BindGroupEntry { binding: slot.binding, resource: resource.clone() })
+                        .collect();
+
+                    device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("Lonas user"), layout, entries: &entries })
+                })
+                .collect()
+        })
     }
 
     // 物ごとの結び方（§10 何枚かのテクスチャ）。同じ結び方は 1 つにまとめる
@@ -585,23 +624,22 @@ impl Renderer {
         &mut self,
         device: &wgpu::Device,
         resources: &ResourceManager,
-        manager: &DrawManagerCore,
+        commands: &[&DrawCommand],
         keys: &[Option<pipeline::PipelineKey>],
         destination: DrawTarget,
         effects: &EffectContext<'_>,
     ) -> (Vec<Option<u32>>, Vec<bool>, Vec<TextureSet>, Vec<[GpuTextureInfo; MAX_TEXTURE_BINDINGS]>) {
-        let mut set_of = Vec::with_capacity(manager.draw_commands.len());
-        let mut backdrops = Vec::with_capacity(manager.draw_commands.len());
+        let mut set_of = Vec::with_capacity(commands.len());
+        let mut backdrops = Vec::with_capacity(commands.len());
         let mut sets = Vec::new();
         let mut infos = Vec::new();
         let mut index_of: HashMap<([Option<TextureBinding>; MAX_TEXTURE_BINDINGS], Option<u8>), u32> = HashMap::new();
-        let mut layer_views: HashMap<u32, wgpu::TextureView> = HashMap::new();
         let color_destination = match destination {
             DrawTarget::Color(id) => Some(id),
             DrawTarget::Surface(_) => None,
         };
 
-        for (command, key) in manager.draw_commands.iter().zip(keys) {
+        for (command, key) in commands.iter().zip(keys) {
             let effect = &command.effect;
 
             if key.is_none() || !effect.binds_textures() {
@@ -643,7 +681,7 @@ impl Renderer {
                             })
                         } else {
                             effect.textures[slot].and_then(|binding| {
-                                self.resolve_binding(device, resources, binding, command.object, color_destination, effects, &mut layer_views)
+                                self.resolve_binding(device, resources, binding, command.object, color_destination, effects)
                             })
                         };
                         let (view, sampler, slot_info) =
@@ -677,7 +715,6 @@ impl Renderer {
         object: crate::object::instance_slots::ObjectId,
         color_destination: Option<crate::gpu::ColorTargetId>,
         effects: &EffectContext<'_>,
-        layer_views: &mut HashMap<u32, wgpu::TextureView>,
     ) -> Option<(wgpu::TextureView, wgpu::Sampler, GpuTextureInfo)> {
         let address = |mode: AddressMode| match mode {
             AddressMode::ClampToEdge => 0,
@@ -694,10 +731,7 @@ impl Renderer {
 
                 let placement = self.atlas.placement(id.slot())?;
                 let atlas_size = self.atlas.size() as f32;
-                let view = layer_views
-                    .entry(placement.layer)
-                    .or_insert_with(|| self.atlas.layer_view(placement.layer))
-                    .clone();
+                let view = self.atlas.layer_view(placement.layer);
                 let mipmaps = self.atlas.mip_level_count() > 1;
                 let clamp = TextureBinding { address_u: AddressMode::ClampToEdge, address_v: AddressMode::ClampToEdge, ..binding };
                 let info = GpuTextureInfo {
