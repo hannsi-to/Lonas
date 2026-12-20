@@ -959,6 +959,27 @@ fn taa_history_is_discarded_on_cut() {
     assert!(partial_pixels(&mut scene, &mut manager, &mut object) > 0, "カットの次のフレーム");
 }
 
+// set_anti_aliasing が通した数は、本当に描けて、数が多いほど輪郭の段が増えるか
+// 使えない数のアダプターでは Err になり、エラーの supported にも入らない
+#[test]
+fn every_accepted_sample_count_draws() {
+    let Some((mut scene, mut manager, mut object)) = edge_scene() else { return };
+
+    for sample_count in [2, 4, 8, 16] {
+        match scene.gpu.set_anti_aliasing(scene.surface, AntiAliasing::Msaa { sample_count }) {
+            Ok(()) => {
+                let count = partial_pixels(&mut scene, &mut manager, &mut object);
+                assert!(count > 10, "{sample_count} サンプルで輪郭がなめらかになっていません（{count} 画素）");
+            }
+            Err(crate::error::LonasError::UnsupportedSampleCount { supported, .. }) => {
+                assert_ne!(sample_count, 4, "4 は必ず使える");
+                assert!(!supported.contains(&sample_count));
+            }
+            Err(error) => panic!("{error}"),
+        }
+    }
+}
+
 #[test]
 fn unsupported_sample_count_is_error() {
     let Some((mut scene, _, _)) = edge_scene() else { return };

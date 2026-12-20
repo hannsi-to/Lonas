@@ -6,6 +6,19 @@ use wgpu::{DownlevelFlags, Features};
 // アダプターに求める機能
 pub(crate) const REQUIRED_FEATURES: Features = Features::INDIRECT_FIRST_INSTANCE;
 
+// あれば頼む機能。無くても描き方は変わらない（MSAA で選べるサンプル数が 1 と 4 だけになる、§11 アンチエイリアス）
+const OPTIONAL_FEATURES: Features = Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES;
+
+// デバイスに頼む機能。adapter はアダプターが持つ機能
+pub(crate) fn requested(adapter: Features) -> Features {
+    REQUIRED_FEATURES | (adapter & OPTIONAL_FEATURES)
+}
+
+// wgpu で必ず使えるサンプル数。ほかの数は、OPTIONAL_FEATURES を頼めたデバイスだけで使える
+pub(crate) fn sample_count_needs_optional(sample_count: u32) -> bool {
+    !matches!(sample_count, 1 | 4)
+}
+
 const REQUIRED_DOWNLEVEL: [(DownlevelFlags, &str); 3] = [
     (DownlevelFlags::VERTEX_STORAGE, "VERTEX_STORAGE（頂点シェーダーでの storage バッファ）"),
     (DownlevelFlags::COMPUTE_SHADERS, "COMPUTE_SHADERS"),
@@ -32,6 +45,16 @@ mod tests {
     #[test]
     fn full_support_passes() {
         assert_eq!(find_missing(Features::INDIRECT_FIRST_INSTANCE, DownlevelFlags::all()), None);
+    }
+
+    #[test]
+    fn optional_feature_is_requested_only_when_available() {
+        let optional = Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES;
+
+        assert_eq!(requested(Features::INDIRECT_FIRST_INSTANCE), REQUIRED_FEATURES);
+        assert_eq!(requested(Features::all()), REQUIRED_FEATURES | optional);
+        assert!(!sample_count_needs_optional(1) && !sample_count_needs_optional(4));
+        assert!(sample_count_needs_optional(2) && sample_count_needs_optional(8));
     }
 
     #[test]
