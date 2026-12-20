@@ -201,7 +201,7 @@ impl GpuContext {
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("Lonas"),
-                required_features: features::REQUIRED_FEATURES,
+                required_features: features::requested(adapter.features()),
                 // アトラスの大きさなどをアダプターの上限まで使えるようにする
                 required_limits: adapter.limits(),
                 // wgpu の既定（128〜256 MB）より小さい区画から始め、余りを減らす。CPU から書く区画はこの半分になる
@@ -846,12 +846,20 @@ impl GpuContext {
     fn check_anti_aliasing(&self, anti_aliasing: AntiAliasing) -> Result<(), LonasError> {
         let AntiAliasing::Msaa { sample_count } = anti_aliasing else { return Ok(()) };
         // サーフェスは sRGB のフォーマットのため、その代表で調べる
-        let flags = self.adapter.get_texture_format_features(wgpu::TextureFormat::Bgra8UnormSrgb).flags;
+        // アダプターが使えても、機能を頼めなかったデバイスでは 1 と 4 しか使えない（頼まずに使うと wgpu の検証で止まる）
+        // 深度とマスクの絵も同じ数で作るため、そのフォーマットも調べる
+        let adapter_specific = self.device.features().contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES);
+        let flags = [wgpu::TextureFormat::Bgra8UnormSrgb, render::pipeline::DEPTH_FORMAT, mask::MASK_FORMAT].map(|format| self.adapter.get_texture_format_features(format).flags);
+        let usable = |count: u32| {
+            (adapter_specific || !features::sample_count_needs_optional(count)) && flags.iter().all(|flags| flags.sample_count_supported(count))
+        };
 
-        if flags.sample_count_supported(sample_count) {
+        if usable(sample_count) {
             Ok(())
         } else {
-            Err(LonasError::UnsupportedSampleCount { requested: sample_count, supported: flags.supported_sample_counts() })
+            let supported = flags[0].supported_sample_counts().into_iter().filter(|&count| usable(count)).collect();
+
+            Err(LonasError::UnsupportedSampleCount { requested: sample_count, supported })
         }
     }
 
