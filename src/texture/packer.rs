@@ -4,6 +4,8 @@
 // 配置した場所（画素）。outer は余白を含む範囲、inner はテクスチャ自体の範囲
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Placement {
+    // アトラスに詰めず、そのテクスチャだけの画像に置く（§11 1 枚ずつ置くテクスチャ）。layer・outer_x・outer_y は 0
+    pub separate: bool,
     pub layer: u32,
     pub outer_x: u32,
     pub outer_y: u32,
@@ -87,6 +89,7 @@ impl ShelfPacker {
         for (index, layer) in self.layers.iter_mut().enumerate() {
             if let Some((x, y)) = layer.allocate(outer_width, outer_height) {
                 return Some(Placement {
+                    separate: false,
                     layer: index as u32,
                     outer_x: x,
                     outer_y: y,
@@ -103,7 +106,27 @@ impl ShelfPacker {
         None
     }
 
+    // 1 枚ずつ置く時の場所。余白と揃え方はレイヤーに詰める時と同じ
+    pub(crate) fn separate(&self, width: u32, height: u32) -> Placement {
+        Placement {
+            separate: true,
+            layer: 0,
+            outer_x: 0,
+            outer_y: 0,
+            outer_width: align_up(width + self.padding * 2, self.alignment),
+            outer_height: align_up(height + self.padding * 2, self.alignment),
+            inner_x: self.padding,
+            inner_y: self.padding,
+            width,
+            height,
+        }
+    }
+
     pub(crate) fn deallocate(&mut self, placement: Placement) {
+        if placement.separate {
+            return;
+        }
+
         self.layers[placement.layer as usize].deallocate(placement);
     }
 

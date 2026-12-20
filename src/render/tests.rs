@@ -654,6 +654,60 @@ fn textured_sprite_and_missing_texture() {
     assert_color(pixel(&pixels, 48, 48), [255, 0, 255], "テクスチャ未指定");
 }
 
+// 1 枚ずつ置いたテクスチャも、アトラスに詰めた時と同じ画素になる（§11 1 枚ずつ置くテクスチャ）
+#[test]
+fn separate_textures_are_drawn_like_atlas_textures() {
+    let reversed: Vec<u8> = QUADRANTS.chunks(4).rev().flatten().copied().collect();
+    let mut results = Vec::new();
+
+    // 2×2 の絵が、アトラスに入る設定と 1 枚ずつになる設定
+    for separate in [None, Some(crate::config::SeparateTextureConfig { min_pixels: 4, max_size: 256 })] {
+        let mut config = test_config();
+        config.texture_atlas.separate = separate;
+        let Some(mut scene) = scene_with(SHADER_TEXTURED, config) else { return };
+        let mut manager = manager_uv(&mut scene);
+        let first = scene.resources.register_texture_rgba(2, 2, &QUADRANTS).unwrap();
+        let second = scene.resources.register_texture_bgra(2, 2, &to_bgra(&reversed)).unwrap();
+        // 1 画素はどちらでもアトラスに入る
+        let small = scene.resources.register_texture_rgba(1, 1, &[0, 255, 255, 255]).unwrap();
+        let mut sprites = [Vector2f::ZERO, Vector2f::new(32.0, 0.0), Vector2f::new(0.0, 32.0)].map(|at| textured_square(&scene, at));
+        for (sprite, texture) in sprites.iter_mut().zip([first, second, small]) {
+            sprite.texture(texture);
+        }
+        let mut draw = |scene: &mut Scene| {
+            let [a, b, c] = &mut sprites;
+            draw_textured(scene, &mut manager, &mut [a, b, c])
+        };
+
+        results.push(draw(&mut scene));
+        let atlas = scene.gpu.renderer().atlas();
+        assert_eq!(atlas.separate_view(first.slot()).is_some(), separate.is_some());
+        assert!(atlas.separate_view(small.slot()).is_none());
+
+        // 中身を替える
+        scene.resources.update_texture_rgba(first, &reversed).unwrap();
+        scene.resources.update_texture_bgra(second, &to_bgra(&QUADRANTS)).unwrap();
+        results.push(draw(&mut scene));
+
+        // 解除したら画像も手放し、同じ番号を小さい絵が使っても前の画像を読まない
+        scene.resources.unregister_texture(first);
+        let reused = scene.resources.register_texture_rgba(1, 1, &[255, 255, 0, 255]).unwrap();
+        assert_eq!(reused.slot(), first.slot());
+        sprites[0].texture(reused);
+        let [a, b, c] = &mut sprites;
+        results.push(draw_textured(&mut scene, &mut manager, &mut [a, b, c]));
+        assert!(scene.gpu.renderer().atlas().separate_view(reused.slot()).is_none());
+    }
+
+    let (packed, separate) = results.split_at(3);
+    assert!(packed == separate, "1 枚ずつ置くと画素が変わりました");
+    assert_color(pixel(&packed[0], 8, 8), [255, 0, 0], "初めの左上");
+    assert_color(pixel(&packed[0], 40, 8), [255, 255, 255], "2 枚目の左上");
+    assert_color(pixel(&packed[0], 8, 40), [0, 255, 255], "小さい絵");
+    assert_color(pixel(&packed[1], 8, 8), [255, 255, 255], "替えた後の左上");
+    assert_color(pixel(&packed[2], 8, 8), [255, 255, 0], "番号を使い直した絵");
+}
+
 // update_texture_rgba：同じ場所に新しい中身を書き、次の end_frame から新しい中身で描く
 #[test]
 fn updated_texture_is_drawn_with_new_contents() {

@@ -2013,6 +2013,16 @@ let color = textureSample(atlas, atlas_sampler, uv, t.layer);
 - 1 つのテクスチャが余白を含めて 1 レイヤーに収まらない場合は `Err(LonasError::TextureTooLarge { width, height, max })`
 - GPU のレイヤーは、置き場所が新しいレイヤーに入ったときに `end_frame` で増やす
 
+#### 1 枚ずつ置くテクスチャ
+
+**決定：`TextureAtlasConfig::separate` を渡すと、大きいテクスチャはレイヤーに詰めず、そのテクスチャだけの画像に置く。**（Aevon の壁紙のメモリ。4K の絵は 4096 のレイヤーを 1 枚ずつ使い、半分近くが余っていた）
+
+- 使う側は変わらない。`TextureId`・`texture()`・`bind_texture`・`update_texture_*`・外の GPU の絵のどれもそのまま使え、シェーダーも書き直さない
+- 画像はレイヤー 1 枚の `texture_2d_array`。形式・余白・ミップマップ・端の扱いはレイヤーに詰める時と同じで、`texture_rects` の範囲だけがその画像の中のもの（レイヤーは 0）になる
+- `texture()` で指した `Object*` を描く時は、アトラスの場所にその画像を結ぶ。結び方が違うので、別の大きい絵を指す `Object*` とは 1 回の DrawCall にまとまらない。小さい絵はこれまで通りまとまる
+- 解除したら、その画像はすぐに手放す（アトラスのレイヤーは増えたら減らない）
+- 却下案：詰め方を変える・レイヤーを増やす倍率を下げる（4K の絵は、どう詰めても 4096 のレイヤーに 1 枚しか入らない）
+
 #### TextureAtlasConfig
 
 ```rust
@@ -2029,12 +2039,22 @@ pub struct TextureAtlasConfig {
     pub mip_level_count: u32,
     /// 拡大・縮小時の補間
     pub filter: FilterMode, // Nearest / Linear
+    /// 大きいテクスチャを、レイヤーに詰めずに 1 枚ずつ置く。None ならすべてレイヤーに詰める
+    pub separate: Option<SeparateTextureConfig>,
+}
+
+pub struct SeparateTextureConfig {
+    /// 画素の数（幅 × 高さ）がこれ以上なら 1 枚ずつ置く。1 レイヤーに収まらないものも 1 枚ずつ置く
+    pub min_pixels: u32,
+    /// 余白を含めた幅・高さの上限（画素）
+    pub max_size: u32,
 }
 ```
 
 - フォーマットは `Rgba8UnormSrgb` で固定（`register_texture_rgba` も sRGB の値として受け取る。§11 色）
 - 値の検査（`GpuContext::new`）：
   - `size` / `max_layers` がアダプターの上限（`max_texture_dimension_2d` / `max_texture_array_layers`）を超える → `Err`（環境に起因、§11 エラーの方針）
+  - `separate` の `max_size` が `max_texture_dimension_2d` を超える → `Err`
   - `initial_layers` が 0、または `max_layers` より大きい → panic
   - `mip_level_count` が 0、または `size` から作れる段数（`floor(log2(size)) + 1`）より多い → panic
 
