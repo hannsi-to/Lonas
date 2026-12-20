@@ -242,6 +242,48 @@ fn atlas_binding_never_reads_neighbors() {
     }
 }
 
+// 1 枚ずつ置いた絵を bind_texture で読んでも、アトラスに詰めた時と同じ画素になる（拡大・縮小・読み方のどれも）
+#[test]
+fn separate_textures_are_bound_like_atlas_textures() {
+    // 幅も高さもミップマップの揃えの倍数でない、色の変わる絵
+    let picture: Vec<u8> = (0..37 * 21u32).flat_map(|i| [(i % 37 * 6) as u8, (i / 37 * 12) as u8, (i * 31 % 256) as u8, 255]).collect();
+    let mut results = Vec::new();
+
+    for separate in [None, Some(crate::config::SeparateTextureConfig { min_pixels: 100, max_size: 256 })] {
+        let mut config = sample_config();
+        config.texture_atlas.separate = separate;
+        let Some(mut scene) = scene(config) else { return };
+        let copy = shader(&mut scene, COPY);
+        let texture = scene.resources.register_texture_rgba(37, 21, &picture).unwrap();
+        let mut frames = Vec::new();
+
+        for mode in [AddressMode::ClampToEdge, AddressMode::Repeat, AddressMode::MirrorRepeat] {
+            for uv in [[0.0, 0.0, 1.0, 1.0], [0.3, 0.2, 0.5, 0.6], [-2.2, -3.1, 4.7, 5.4]] {
+                let mut sprite = object(&scene, copy);
+                sprite.bind_texture(0, Some(TextureBinding::new(texture).address(mode)));
+                scene.gpu.begin_frame();
+                quad(&mut sprite, &mut scene.manager, [0.0, 0.0, 64.0, 64.0], uv, [1.0; 4]);
+                scene
+                    .gpu
+                    .end_frame(
+                        &mut scene.resources,
+                        &[SurfaceDraw { surface: scene.surface, clear_color: Some(Color::BLACK), views: &[DrawView::new(&scene.manager)], masks: &[] }],
+                        &mut [&mut scene.manager],
+                    )
+                    .unwrap();
+                frames.push(scene.gpu.read_pixels(scene.surface));
+            }
+        }
+
+        assert_eq!(scene.gpu.renderer().atlas().separate_view(texture.slot()).is_some(), separate.is_some());
+        results.push(frames);
+    }
+
+    let worst = results[0].iter().flatten().zip(results[1].iter().flatten()).flat_map(|(a, b)| a.iter().zip(b).map(|(&a, &b)| a.abs_diff(b))).max();
+    // 画像の大きさが違うので、補間の端数の丸めだけは違ってよい
+    assert!(worst <= Some(2), "1 枚ずつ置くと画素が変わりました（差 {worst:?}）");
+}
+
 // 色の絵の読み方（繰り返す）と、写し（backdrop）を 2 回続けて取れること
 #[test]
 fn backdrop_copies_what_was_drawn_before() {

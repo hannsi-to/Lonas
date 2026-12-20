@@ -25,6 +25,15 @@ struct GpuTextureRect {
 
 const _: () = assert!(size_of::<GpuTextureRect>() == crate::wgsl::TEXTURE_RECT_SIZE as usize);
 
+// 1 枚ずつ置くテクスチャ。アトラスと同じ形式で、レイヤーが 1 枚だけのもの
+struct SeparateTexture {
+    texture: wgpu::Texture,
+    // シェーダーのアトラスの場所に置く画像（texture_2d_array）
+    array: wgpu::TextureView,
+    // bind_texture 用の画像（texture_2d）
+    single: wgpu::TextureView,
+}
+
 pub(crate) struct Atlas {
     // 今のレイヤー数と上限
     layers: u32,
@@ -40,6 +49,8 @@ pub(crate) struct Atlas {
     // テクスチャの番号 → アトラス上の範囲とレイヤー（§11 UV の変換）
     rects: wgpu::Buffer,
     placements: HashMap<u32, Placement>,
+    // アトラスに詰めず 1 枚ずつ置くテクスチャの画像（§11 1 枚ずつ置くテクスチャ）
+    separate: HashMap<u32, SeparateTexture>,
     // BGRA・外の絵の写し元（§11 外の GPU の絵）。BGRA は転送先として使い回し、外の絵は次に替えるか解除するまで持つ
     sources: HashMap<u32, wgpu::Texture>,
     mipmap: MipmapGenerator,
@@ -62,7 +73,7 @@ impl Atlas {
             mipmap_filter: if atlas.mip_level_count > 1 { wgpu::MipmapFilterMode::Linear } else { wgpu::MipmapFilterMode::Nearest },
             ..Default::default()
         });
-        let texture = create_texture(device, atlas.size, atlas.initial_layers, atlas.mip_level_count);
+        let texture = create_texture(device, (atlas.size, atlas.size), atlas.initial_layers, atlas.mip_level_count);
         let (_, missing) = ShelfPacker::for_texture_atlas(atlas);
         let mut result = Self {
             layers: atlas.initial_layers,
@@ -76,6 +87,7 @@ impl Atlas {
             sampler,
             rects: create_rects(device, 64),
             placements: HashMap::new(),
+            separate: HashMap::new(),
             sources: HashMap::new(),
             mipmap: MipmapGenerator::new(device),
             blit: Blit::new(device),
@@ -104,7 +116,11 @@ impl Atlas {
     pub(crate) fn add(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, slot: u32, placement: Placement, data: TextureData) {
         assert_eq!((placement.width, placement.height), (data.width, data.height), "テクスチャの中身の大きさが配置と違います");
 
-        if placement.layer >= self.layers {
+        if placement.separate {
+            let texture = create_texture(device, (placement.outer_width, placement.outer_height), 1, self.mip_level_count);
+            let (array, single) = (array_view(&texture), layer_view(&texture, 0));
+            self.separate.insert(slot, SeparateTexture { texture, array, single });
+        } else if placement.layer >= self.layers {
             self.add_layers(device, queue, placement.layer + 1);
         }
 
@@ -125,6 +141,7 @@ impl Atlas {
     // RGBA はそのまま転送する。BGRA と外の絵は GPU の描画で並びを直して写す（CPU で並べ替えない、§11 外の GPU の絵）
     fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, slot: u32, placement: &Placement, data: TextureData) {
         let mut encoder = device.create_command_encoder(&Default::default());
+        let target = self.separate.get(&slot).map_or(&self.texture, |separate| &separate.texture).clone();
 
         match data.contents {
             TextureContents::Rgba(pixels) => {
@@ -133,7 +150,7 @@ impl Atlas {
 
                 queue.write_texture(
                     wgpu::TexelCopyTextureInfo {
-                        texture: &self.texture,
+                        texture: &target,
                         mip_level: 0,
                         origin: wgpu::Origin3d { x: placement.outer_x, y: placement.outer_y, z: placement.layer },
                         aspect: wgpu::TextureAspect::All,
@@ -157,10 +174,10 @@ impl Atlas {
                     wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(data.width * 4), rows_per_image: Some(data.height) },
                     wgpu::Extent3d { width: data.width, height: data.height, depth_or_array_layers: 1 },
                 );
-                self.blit.copy(device, &mut encoder, &self.texture, &source, placement);
+                self.blit.copy(device, &mut encoder, &target, &source, placement);
             }
             TextureContents::External(frame) => {
-                self.blit.copy(device, &mut encoder, &self.texture, frame.texture(), placement);
+                self.blit.copy(device, &mut encoder, &target, frame.texture(), placement);
                 frame.release(&mut encoder);
                 // 次に替えるか解除するまで持つ（使う側との約束）
                 self.sources.insert(slot, frame.texture().clone());
@@ -168,7 +185,7 @@ impl Atlas {
         }
 
         for level in 1..self.mip_level_count {
-            self.mipmap.generate(device, &mut encoder, &self.texture, placement, level);
+            self.mipmap.generate(device, &mut encoder, &target, placement, level);
         }
 
         queue.submit([encoder.finish()]);
@@ -201,6 +218,7 @@ impl Atlas {
     // 場所の空きは ResourceManager が戻す。表の値は番号が再利用されるまで残す（§11 UV の変換）
     pub(crate) fn remove(&mut self, slot: u32) {
         self.placements.remove(&slot);
+        self.separate.remove(&slot);
         self.sources.remove(&slot);
     }
 
@@ -219,8 +237,29 @@ impl Atlas {
         self.sources.get(&slot)
     }
 
-    pub(crate) fn size(&self) -> u32 {
-        self.size
+    // 番号のテクスチャが載っている画像の幅・高さ
+    fn sheet_size(&self, slot: u32) -> [f32; 2] {
+        match self.separate.get(&slot) {
+            Some(separate) => [separate.texture.width() as f32, separate.texture.height() as f32],
+            None => [self.size as f32; 2],
+        }
+    }
+
+    // bind_texture で読む時の、番号のテクスチャの画像と、余白を含まない範囲の UV
+    pub(crate) fn bound(&mut self, slot: u32) -> Option<(wgpu::TextureView, [f32; 4])> {
+        let placement = self.placement(slot)?;
+        let rect = self.rect(slot).rect;
+        let view = match self.separate.get(&slot) {
+            Some(separate) => separate.single.clone(),
+            None => self.layer_view(placement.layer),
+        };
+
+        Some((view, rect))
+    }
+
+    // 1 枚ずつ置いたテクスチャの、シェーダーのアトラスの場所に置く画像。アトラスに詰めたものは None
+    pub(crate) fn separate_view(&self, slot: u32) -> Option<&wgpu::TextureView> {
+        self.separate.get(&slot).map(|separate| &separate.array)
     }
 
     pub(crate) fn mip_level_count(&self) -> u32 {
@@ -228,20 +267,12 @@ impl Atlas {
     }
 
     // 1 つのレイヤーだけの画像（bind_texture で読む、§10 何枚かのテクスチャ）。アトラスを作り直すまで同じ物を返す
-    pub(crate) fn layer_view(&mut self, layer: u32) -> wgpu::TextureView {
+    fn layer_view(&mut self, layer: u32) -> wgpu::TextureView {
         let texture = &self.texture;
 
         self.layer_views
             .entry(layer)
-            .or_insert_with(|| {
-                texture.create_view(&wgpu::TextureViewDescriptor {
-                    label: Some("Lonas atlas layer"),
-                    dimension: Some(wgpu::TextureViewDimension::D2),
-                    base_array_layer: layer,
-                    array_layer_count: Some(1),
-                    ..Default::default()
-                })
-            })
+            .or_insert_with(|| layer_view(texture, layer))
             .clone()
     }
 
@@ -269,10 +300,10 @@ impl Atlas {
     // 余白を含まない範囲の UV（§11 にじみ対策）
     fn rect(&self, slot: u32) -> GpuTextureRect {
         let p = &self.placements[&slot];
-        let size = self.size as f32;
+        let [width, height] = self.sheet_size(slot);
 
         GpuTextureRect {
-            rect: [p.inner_x as f32 / size, p.inner_y as f32 / size, p.width as f32 / size, p.height as f32 / size],
+            rect: [p.inner_x as f32 / width, p.inner_y as f32 / height, p.width as f32 / width, p.height as f32 / height],
             layer: p.layer,
             _pad: [0; 3],
         }
@@ -286,7 +317,7 @@ impl Atlas {
         assert!(needed <= self.max_layers, "テクスチャアトラスのレイヤー数が max_layers（{}）を超えます", self.max_layers);
         self.layers = ((current as f32 * self.growth_factor).ceil() as u32).max(needed).min(self.max_layers);
 
-        let texture = create_texture(device, self.size, self.layers, self.mip_level_count);
+        let texture = create_texture(device, (self.size, self.size), self.layers, self.mip_level_count);
         // 新しいテクスチャへの書き込み（write_texture）より先に、コピーを終えておく
         let mut encoder = device.create_command_encoder(&Default::default());
 
@@ -324,10 +355,10 @@ fn pad_with_edges(pixels: &[u8], width: u32, height: u32, placement: &Placement)
     padded
 }
 
-fn create_texture(device: &wgpu::Device, size: u32, layers: u32, mip_level_count: u32) -> wgpu::Texture {
+fn create_texture(device: &wgpu::Device, (width, height): (u32, u32), layers: u32, mip_level_count: u32) -> wgpu::Texture {
     device.create_texture(&wgpu::TextureDescriptor {
         label: Some("Lonas atlas"),
-        size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: layers },
+        size: wgpu::Extent3d { width, height, depth_or_array_layers: layers },
         mip_level_count,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
@@ -343,6 +374,16 @@ fn create_texture(device: &wgpu::Device, size: u32, layers: u32, mip_level_count
 
 fn array_view(texture: &wgpu::Texture) -> wgpu::TextureView {
     texture.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() })
+}
+
+fn layer_view(texture: &wgpu::Texture, layer: u32) -> wgpu::TextureView {
+    texture.create_view(&wgpu::TextureViewDescriptor {
+        label: Some("Lonas atlas layer"),
+        dimension: Some(wgpu::TextureViewDimension::D2),
+        base_array_layer: layer,
+        array_layer_count: Some(1),
+        ..Default::default()
+    })
 }
 
 fn create_rects(device: &wgpu::Device, entries: u64) -> wgpu::Buffer {

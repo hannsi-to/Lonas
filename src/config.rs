@@ -255,6 +255,17 @@ pub struct TextureAtlasConfig {
     pub mip_level_count: u32,
     /// 拡大・縮小時の補間
     pub filter: FilterMode,
+    /// 大きいテクスチャを、レイヤーに詰めずに 1 枚ずつ置く。None ならすべてレイヤーに詰める
+    pub separate: Option<SeparateTextureConfig>,
+}
+
+/// アトラスに詰めず、そのテクスチャだけの画像に置くもの（§11 1 枚ずつ置くテクスチャ）
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct SeparateTextureConfig {
+    /// 画素の数（幅 × 高さ）がこれ以上なら 1 枚ずつ置く。1 レイヤーに収まらないものも 1 枚ずつ置く
+    pub min_pixels: u32,
+    /// 1 枚ずつ置くテクスチャの、余白を含めた幅・高さの上限（画素）。超えたら Err(TextureTooLarge)
+    pub max_size: u32,
 }
 
 // グリフのアトラス（§13 グリフのアトラス）。フォーマット（R8Unorm / Rgba8Unorm）ごとに 1 つずつ作る
@@ -403,6 +414,7 @@ pub(crate) mod tests {
                 padding: 2,
                 mip_level_count: 4,
                 filter: FilterMode::Linear,
+                separate: None,
             },
             glyph_atlas: GlyphAtlasConfig {
                 size: 1024,

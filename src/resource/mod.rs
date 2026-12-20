@@ -489,7 +489,25 @@ impl ResourceManager {
 
     // アトラス上の場所を決める。入らなければ max_layers までレイヤーを足して探す（GPU のレイヤーは end_frame で足す）
     fn place_texture(&mut self, width: u32, height: u32) -> Result<Placement, LonasError> {
-        if !self.atlas_packer.fits(width, height) {
+        let fits = self.atlas_packer.fits(width, height);
+
+        // 大きいもの・1 レイヤーに収まらないものは 1 枚ずつ置く（§11 1 枚ずつ置くテクスチャ）
+        if let Some(separate) = self.texture_atlas.separate
+            && (!fits || width as u64 * height as u64 >= separate.min_pixels as u64)
+        {
+            // 余白を足す前に比べ、桁あふれを防ぐ
+            if width <= separate.max_size && height <= separate.max_size {
+                let placement = self.atlas_packer.separate(width, height);
+
+                if placement.outer_width <= separate.max_size && placement.outer_height <= separate.max_size {
+                    return Ok(placement);
+                }
+            }
+
+            return Err(LonasError::TextureTooLarge { width, height, max: separate.max_size });
+        }
+
+        if !fits {
             return Err(LonasError::TextureTooLarge { width, height, max: self.texture_atlas.size });
         }
 
@@ -604,6 +622,32 @@ mod tests {
 
     fn pixels(width: u32, height: u32) -> Vec<u8> {
         vec![255; (width * height * 4) as usize]
+    }
+
+    // 1 枚ずつ置くテクスチャは、アトラスのレイヤーを使わない。max_size を超えたら Err
+    #[test]
+    fn separate_textures_do_not_use_layers() {
+        let mut config = ResourceConfig::for_tests();
+        config.texture_atlas.size = 64;
+        config.texture_atlas.max_layers = 1;
+        config.texture_atlas.separate = Some(crate::config::SeparateTextureConfig { min_pixels: 400, max_size: 200 });
+        let mut resources = ResourceManager::new(config);
+        let mut register = |width, height| resources.register_texture_rgba(width, height, &pixels(width, height)).map(|id| (id, resources.texture_placement(id).separate));
+
+        assert!(!register(10, 10).unwrap().1);
+        // 画素は少ないが、1 レイヤーに収まらない
+        assert!(register(100, 2).unwrap().1);
+        let big: Vec<_> = (0..5).map(|_| register(60, 60).unwrap()).collect();
+        assert!(big.iter().all(|&(_, separate)| separate));
+        // 余白を含めて 200 を超える
+        assert!(matches!(register(200, 4), Err(LonasError::TextureTooLarge { width: 200, height: 4, max: 200 })));
+        assert!(matches!(register(1, 5000), Err(LonasError::TextureTooLarge { max: 200, .. })));
+        assert!(!register(10, 10).unwrap().1);
+
+        for (id, _) in big {
+            resources.unregister_texture(id);
+        }
+        assert_eq!(resources.atlas_packer.layer_count(), 1);
     }
 
     #[test]

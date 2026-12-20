@@ -103,6 +103,8 @@ const TEXTURE_FLAG_ATLAS: u32 = 16;
 
 // 1 つの結び方（§10 何枚かのテクスチャ）。8 つの絵・サンプラーと表
 struct TextureSet {
+    // 1 枚ずつ置いたテクスチャを texture() で読む物の、アトラスの場所に置く画像（§11 1 枚ずつ置くテクスチャ）
+    atlas: Option<wgpu::TextureView>,
     views: Vec<wgpu::TextureView>,
     samplers: Vec<wgpu::Sampler>,
 }
@@ -560,7 +562,7 @@ impl Renderer {
             (b.camera, camera),
             (b.instances, instances.as_entire_binding()),
             (b.instance_order, resources.order.buffer.as_entire_binding()),
-            (b.atlas_texture, wgpu::BindingResource::TextureView(self.atlas.view())),
+            (b.atlas_texture, wgpu::BindingResource::TextureView(set.and_then(|(set, _)| set.atlas.as_ref()).unwrap_or(self.atlas.view()))),
             (b.atlas_sampler, wgpu::BindingResource::Sampler(self.atlas.sampler())),
             (b.texture_rects, self.atlas.rects().as_entire_binding()),
             (b.uniform, uniform.as_entire_binding()),
@@ -633,7 +635,8 @@ impl Renderer {
         let mut backdrops = Vec::with_capacity(commands.len());
         let mut sets = Vec::new();
         let mut infos = Vec::new();
-        let mut index_of: HashMap<([Option<TextureBinding>; MAX_TEXTURE_BINDINGS], Option<u8>), u32> = HashMap::new();
+        #[allow(clippy::type_complexity)]
+        let mut index_of: HashMap<([Option<TextureBinding>; MAX_TEXTURE_BINDINGS], Option<u8>, Option<u32>), u32> = HashMap::new();
         let color_destination = match destination {
             DrawTarget::Color(id) => Some(id),
             DrawTarget::Surface(_) => None,
@@ -642,7 +645,10 @@ impl Renderer {
         for (command, key) in commands.iter().zip(keys) {
             let effect = &command.effect;
 
-            if key.is_none() || !effect.binds_textures() {
+            // 1 枚ずつ置いたテクスチャは、アトラスの場所の画像を差し替えて読む
+            let separate = command.settings.texture.map(|id| id.slot()).filter(|&slot| self.atlas.separate_view(slot).is_some());
+
+            if key.is_none() || !effect.binds_textures() && separate.is_none() {
                 set_of.push(None);
                 backdrops.push(false);
                 continue;
@@ -662,7 +668,7 @@ impl Renderer {
 
             backdrops.push(backdrop.is_some());
 
-            let set_key = (effect.textures, effect.backdrop);
+            let set_key = (effect.textures, effect.backdrop, separate);
             let index = match index_of.get(&set_key) {
                 Some(&index) => index,
                 None => {
@@ -692,7 +698,9 @@ impl Renderer {
                         *slot_info_out = slot_info;
                     }
 
-                    sets.push(TextureSet { views, samplers });
+                    let atlas = separate.and_then(|slot| self.atlas.separate_view(slot).cloned());
+
+                    sets.push(TextureSet { atlas, views, samplers });
                     infos.push(info);
                     index_of.insert(set_key, sets.len() as u32 - 1);
                     sets.len() as u32 - 1
@@ -730,17 +738,11 @@ impl Renderer {
                 assert!(resources.is_texture_valid(id), "登録解除済みの TextureId を bind_texture で結んだ Object があります");
 
                 let placement = self.atlas.placement(id.slot())?;
-                let atlas_size = self.atlas.size() as f32;
-                let view = self.atlas.layer_view(placement.layer);
+                let (view, rect) = self.atlas.bound(id.slot())?;
                 let mipmaps = self.atlas.mip_level_count() > 1;
                 let clamp = TextureBinding { address_u: AddressMode::ClampToEdge, address_v: AddressMode::ClampToEdge, ..binding };
                 let info = GpuTextureInfo {
-                    rect: [
-                        placement.inner_x as f32 / atlas_size,
-                        placement.inner_y as f32 / atlas_size,
-                        placement.width as f32 / atlas_size,
-                        placement.height as f32 / atlas_size,
-                    ],
+                    rect,
                     size: [placement.width as f32, placement.height as f32],
                     flags: flags | TEXTURE_FLAG_ATLAS,
                     _pad: 0,

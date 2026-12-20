@@ -204,9 +204,8 @@ impl GpuContext {
                 required_features: features::requested(adapter.features()),
                 // アトラスの大きさなどをアダプターの上限まで使えるようにする
                 required_limits: adapter.limits(),
-                // wgpu の既定（128〜256 MB）より小さい区画から始め、余りを減らす。CPU から書く区画はこの半分になる
-                // これより小さいと、4K の絵 1 枚（33 MB）が区画に入らず、毎フレームの確保でとても遅くなる（Vulkan の動画で 120 → 47 fps だった）
-                memory_hints: wgpu::MemoryHints::Manual { suballocated_device_memory_block_size: 80 << 20..256 << 20 },
+                // wgpu の既定（128〜256 MB）より小さい区画にして、余りを減らす。CPU から書く区画はこの半分になる
+                memory_hints: wgpu::MemoryHints::Manual { suballocated_device_memory_block_size: memory_block_size(adapter.get_info().backend) },
                 ..Default::default()
             })
             .await
@@ -944,6 +943,17 @@ impl GpuContext {
     }
 }
 
+// GPU のメモリをまとめて取る区画の大きさ（最初の区画と、増やした時の上限）
+fn memory_block_size(backend: wgpu::Backend) -> std::ops::Range<u64> {
+    match backend {
+        // 区画の大きさがそのままプロセスのメモリに数えられる。小さい区画を足していく方が余りが少ない
+        // 区画に入らない大きい絵は、ちょうどの大きさで取られる
+        wgpu::Backend::Dx12 => 16 << 20..32 << 20,
+        // これより小さく始めると、Vulkan では 4K の絵 1 枚（33 MB）が CPU から書く区画に入らず、毎フレームの確保でとても遅くなる（動画で 120 → 47 fps だった）
+        _ => 80 << 20..128 << 20,
+    }
+}
+
 fn create_instance(backend: Backend, alpha_mode: AlphaMode) -> wgpu::Instance {
     let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
 
@@ -967,6 +977,11 @@ fn create_instance(backend: Backend, alpha_mode: AlphaMode) -> wgpu::Instance {
 fn check_limits(config: &LonasConfig, limits: &wgpu::Limits) -> Result<(), LonasError> {
     let checks = [
         ("texture_atlas.size（max_texture_dimension_2d）", config.texture_atlas.size as u64, limits.max_texture_dimension_2d as u64),
+        (
+            "texture_atlas.separate の max_size（max_texture_dimension_2d）",
+            config.texture_atlas.separate.map_or(0, |separate| separate.max_size) as u64,
+            limits.max_texture_dimension_2d as u64,
+        ),
         ("texture_atlas.max_layers（max_texture_array_layers）", config.texture_atlas.max_layers as u64, limits.max_texture_array_layers as u64),
         ("glyph_atlas.size（max_texture_dimension_2d）", config.glyph_atlas.size as u64, limits.max_texture_dimension_2d as u64),
         ("glyph_atlas.max_layers（max_texture_array_layers）", config.glyph_atlas.max_layers as u64, limits.max_texture_array_layers as u64),

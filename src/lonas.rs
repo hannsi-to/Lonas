@@ -3,7 +3,7 @@
 pub use crate::color::Color;
 pub use crate::config::{
     AlphaMode, AntiAliasing, Backend, BindingConfig, BindingSlot, Blend, CoordinateSystemConfig, CullMode, FilterMode, Handedness,
-    LonasConfig, MemoryCapacity, MemoryConfig, MotionVectorFormat, Origin2D, PresentMode, GlyphAtlasConfig, TaaConfig, TextureAtlasConfig,
+    LonasConfig, MemoryCapacity, MemoryConfig, MotionVectorFormat, Origin2D, PresentMode, GlyphAtlasConfig, SeparateTextureConfig, TaaConfig, TextureAtlasConfig,
 };
 pub use crate::draw::{Camera2D, Camera3D, CameraId, DrawManager2D, DrawManager3D, DrawView, DrawViewBuilder, ProjectionMode, ViewCameraType};
 pub use crate::error::LonasError;

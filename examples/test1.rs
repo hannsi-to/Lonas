@@ -286,6 +286,7 @@ impl TestApplication {
                 padding: 2,
                 mip_level_count: 4,
                 filter: FilterMode::Linear,
+                separate: None,
             },
             glyph_atlas: GlyphAtlasConfig {
                 size: 1024,
