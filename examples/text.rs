@@ -75,6 +75,7 @@ impl State {
             bold_weight: 0.03,
             outline_width: 0.06,
             orientation: Orientation::Horizontal,
+            features: Vec::new(),
         };
         let formatted = Formatted::parse(TEXT).unwrap();
         let layout_2d = resources.layout_text(&style, &formatted);

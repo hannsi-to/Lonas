@@ -71,6 +71,7 @@ impl State {
                     bold_weight: 0.03,
                     outline_width: 0.05,
                     orientation: Orientation::Horizontal,
+                    features: Vec::new(),
                 };
                 resources.layout_text(&style, &Formatted::plain(TEXT))
             })

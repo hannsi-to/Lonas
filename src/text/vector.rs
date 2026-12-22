@@ -7,7 +7,7 @@ use std::f32::consts::FRAC_1_SQRT_2;
 use lyon_tessellation::math::point;
 use lyon_tessellation::path::Path;
 use lyon_tessellation::{BuffersBuilder, FillOptions, FillRule, FillTessellator, FillVertex, VertexBuffers};
-use skrifa::instance::{LocationRef, Size};
+use skrifa::instance::Size;
 use skrifa::outline::{DrawSettings, OutlinePen};
 use skrifa::{FontRef, GlyphId, MetadataProvider};
 
@@ -179,7 +179,7 @@ pub(crate) fn tessellate_glyph(font: &FontData, key: &ShapeKey) -> GlyphShape {
     };
 
     let mut recorder = Recorder::default();
-    if glyph.draw(DrawSettings::unhinted(Size::unscaled(), LocationRef::default()), &mut recorder).is_err() {
+    if glyph.draw(DrawSettings::unhinted(Size::unscaled(), font.location()), &mut recorder).is_err() {
         return GlyphShape::default();
     }
 

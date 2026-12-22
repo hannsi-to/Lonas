@@ -35,6 +35,7 @@ fn style(families: Vec<FontFamily>, max_width: Option<f32>) -> TextStyle {
         bold_weight: 0.03,
         outline_width: 0.05,
         orientation: Orientation::Horizontal,
+        features: Vec::new(),
     }
 }
 
@@ -553,4 +554,39 @@ fn unregistered_font_panics() {
 
     resources.unregister_font(latin);
     resources.layout_text(&style(vec![FontFamily::new(latin)], None), &parse("a"));
+}
+
+// ---- 可変フォントの軸と OpenType の機能（§13 可変フォントの軸・OpenType の機能） ----
+
+#[test]
+fn static_fonts_have_no_axes_and_variants_keep_the_shape() {
+    let Fonts { mut resources, latin, .. } = fonts();
+    assert!(resources.font_axes(latin).is_empty());
+
+    let bold = resources.register_font_variant(latin, &[FontVariation { tag: *b"wght", value: 700.0 }]);
+    assert_ne!(bold, latin);
+    let text = parse("Hello");
+    let plain = resources.layout_text(&style(vec![FontFamily::new(latin)], None), &text);
+    let varied = resources.layout_text(&style(vec![FontFamily::new(bold)], None), &text);
+    let advances = |layout: &TextLayout| layout.glyphs().iter().map(|glyph| glyph.advance).collect::<Vec<_>>();
+    assert_eq!(advances(&plain), advances(&varied));
+
+    // 元を登録解除しても、分けた書体は使える
+    resources.unregister_font(latin);
+    assert!(resources.is_font_valid(bold));
+    assert_eq!(resources.layout_text(&style(vec![FontFamily::new(bold)], None), &text).glyphs().len(), 5);
+}
+
+#[test]
+fn features_reach_the_shaper() {
+    let Fonts { resources, japanese, .. } = fonts();
+    let text = parse("あ、い。");
+    let width = |features: Vec<FontFeature>| {
+        let layout = resources.layout_text(&TextStyle { features, ..style(vec![FontFamily::new(japanese)], None) }, &text);
+        layout.glyphs().iter().map(|glyph| glyph.advance).sum::<f32>()
+    };
+    // palt（約物を詰める）を入れると、全角の句読点が狭くなる
+    let full = width(Vec::new());
+    let proportional = width(vec![FontFeature { tag: *b"palt", value: 1 }]);
+    assert!(proportional < full, "palt should narrow the punctuation: {proportional} < {full}");
 }

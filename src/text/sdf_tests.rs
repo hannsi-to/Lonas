@@ -33,6 +33,7 @@ mod without_feature {
                 bold_weight: 0.03,
                 outline_width: 0.05,
                 orientation: Orientation::Horizontal,
+                features: Vec::new(),
             },
             &Formatted::plain("a"),
         );
@@ -74,6 +75,7 @@ mod with_feature {
             bold_weight: BOLD,
             outline_width: OUTLINE,
             orientation: Orientation::Horizontal,
+            features: Vec::new(),
         }
     }
 

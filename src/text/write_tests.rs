@@ -38,6 +38,7 @@ fn style(latin: FontId, japanese: FontId) -> TextStyle {
         bold_weight: 0.03,
         outline_width: 0.05,
         orientation: Orientation::Horizontal,
+        features: Vec::new(),
     }
 }
 

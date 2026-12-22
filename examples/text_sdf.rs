@@ -63,6 +63,7 @@ impl State {
             bold_weight: 0.04,
             outline_width: 0.06,
             orientation: Orientation::Horizontal,
+            features: Vec::new(),
         };
         let plain = resources.layout_text(&style, &Formatted::plain("AMag"));
         let styled = resources.layout_text(&style, &Formatted::parse("§[bold]§[outline #d04040]AMag").unwrap());

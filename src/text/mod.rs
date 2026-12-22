@@ -11,7 +11,7 @@ pub(crate) mod vector;
 mod write;
 
 pub use bitmap::Hinting;
-pub use font::FontFamily;
+pub use font::{FontAxis, FontFamily, FontFeature, FontVariation};
 pub(crate) use font::FontData;
 pub use format::{
     Formatted, LineDecoration, MARKER, NamedColor, ResetTarget, Shadow, TextFormat, TextFormatError,

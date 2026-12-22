@@ -20,7 +20,7 @@ use crate::text::bitmap::{BitmapCache, BitmapGlyph, BitmapKey, DistanceSettings}
 #[cfg(feature = "text")]
 use crate::text::vector::{GlyphShape, ShapeKey, VectorCache, tessellate_glyph};
 #[cfg(feature = "text")]
-use crate::text::{FontData, TextConfig};
+use crate::text::{FontAxis, FontData, FontVariation, TextConfig};
 pub(crate) use texture::{TextureContents, TextureData};
 
 // ResourceManager ごとの識別子。別の ResourceManager の ID を見分ける（§11 ID）
@@ -317,6 +317,21 @@ impl ResourceManager {
         let font = FontData::new(bytes.into()).ok_or(LonasError::InvalidFont)?;
 
         Ok(FontId(self.fonts.insert(font)))
+    }
+
+    // 登録したフォントの、軸の位置だけを変えた書体を、別の FontId として登録する（§13 可変フォントの軸）。
+    // バイト列は元と分け合う。元を登録解除しても、こちらは使える。軸の無いフォントでは元と同じ形になる
+    #[cfg(feature = "text")]
+    pub fn register_font_variant(&mut self, base: FontId, variations: &[FontVariation]) -> FontId {
+        let font = self.font(base).variant(variations);
+
+        FontId(self.fonts.insert(font))
+    }
+
+    // 可変フォントの軸。可変でなければ空（§13 可変フォントの軸）
+    #[cfg(feature = "text")]
+    pub fn font_axes(&self, id: FontId) -> Vec<FontAxis> {
+        self.font(id).axes()
     }
 
     // 呼んだ時点で ID を無効にする。無効な ID を使う TextStyle は layout_text で panic

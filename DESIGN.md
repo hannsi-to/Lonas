@@ -2748,6 +2748,26 @@ resource_manager.unregister_font(font_id);
 - 行送りの値は、`OS/2` の `USE_TYPO_METRICS` が立っていれば `typo` の値、なければ `hhea` の値（0 なら `typo`、それもなければ `win`）を使う。登録の時点で読んでおく
 - 却下案：テキスト専用の型（`FontSystem` など）をユーザーが持つ。`ResourceManager` は増えないが、GPU に送るものができたときに `end_frame` までの経路を別に作る必要がある
 
+### 可変フォントの軸
+
+**決定（後で足した。2026-12-22。Aevon の頼み）：軸の位置ごとに、別の `FontId` として登録する。**
+
+```rust
+let axes: Vec<FontAxis> = resource_manager.font_axes(font_id);           // 可変でなければ空。値は使う人の空間
+let bold: FontId = resource_manager.register_font_variant(font_id, &[FontVariation { tag: *b"wght", value: 700.0 }]);
+```
+
+- バイト列は元と分け合う（`Arc`）。輪郭（skrifa）と整形（HarfRust）は、その `FontId` の軸の位置で読む。行送りの値も、その位置で読み直す
+- グリフのキャッシュは `FontId` ごとなので、そのまま使える。太字・斜体の書体の組（`FontFamily`）にも、ほかのフォントと同じく入れられる
+- 知らない軸は無視し、範囲の外の値は軸の端に寄せる（read-fonts の `InstanceBuilder` のまま）。軸の無いフォントでは、元と同じ形の別の `FontId` になる
+- 元を登録解除しても、分けた書体は使える（バイト列を分け合っているため）
+- 位置を変えるたびに新しい `FontId` とグリフの絵ができる。同じ位置を何度も作らないのは使う側の仕事（Lonas は貯めない）
+- 却下案：`TextStyle` に軸の位置を持たせる。整形のたびに書体を作り直すか、`ResourceManager` の中に位置ごとの貯め置きが要り、`layout_text(&self)` を変えることになる
+
+### OpenType の機能
+
+**決定（後で足した。2026-12-22）：`TextStyle::features`（`Vec<FontFeature>`）を、そのまま HarfRust に渡す。** `FontFeature { tag: *b"tnum", value: 1 }`。0 で切り、1 以上で入れる（代わりの字の番号）。全部の字に効く（字ごとに変える書式は無い）。
+
 ### CPU 側の設定：TextConfig
 
 **決定：グリフを作る側の設定は `TextConfig` にまとめ、`ResourceManager::new` で受け取る。**
