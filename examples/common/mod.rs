@@ -2,7 +2,7 @@
 
 use lonas::lonas::{
     AlphaMode, AntiAliasing, Backend, BindingConfig, BindingSlot, Blend, CoordinateSystemConfig, CullMode, FilterMode, GlyphAtlasConfig, Handedness,
-    LonasConfig, MemoryCapacity, MemoryConfig, MotionVectorFormat, Origin2D, PresentMode, ResourceConfig, TaaConfig,
+    LonasConfig, MemoryCapacity, MemoryConfig, MotionVectorFormat, Origin2D, PowerPreference, PresentMode, ResourceConfig, TaaConfig,
     TextureAtlasConfig,
 };
 #[cfg(feature = "text")]
@@ -69,6 +69,7 @@ pub fn config() -> LonasConfig {
         culling_2d: true,
         initial_anti_aliasing: AntiAliasing::None,
         backend: Backend::Auto,
+        power_preference: PowerPreference::HighPerformance,
         initial_present_mode: PresentMode::AutoVsync,
         alpha_mode: AlphaMode::Opaque,
         taa: TaaConfig {

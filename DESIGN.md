@@ -281,6 +281,8 @@ pub struct LonasConfig {
     pub initial_anti_aliasing: AntiAliasing,
     /// 使う GPU の API（§8）
     pub backend: Backend,
+    /// 使う GPU の選び方（§8 使う GPU の選び方）
+    pub power_preference: PowerPreference,
     /// 各サーフェスの最初の Present mode（§8）
     /// 実行中は set_present_mode でサーフェスごとに変更できる
     pub initial_present_mode: PresentMode,
@@ -896,6 +898,29 @@ pub enum AlphaMode {
 - `Blend::Alpha` で透明にクリアした上に描くと、描画先の色はアルファを掛けた値になる。`PreMultiplied` ならそのまま正しく透ける
 - 却下案：サーフェスごとに `set_alpha_mode` で変える（DirectX 12 の Visual の切り替えはインスタンスの作り直しになり、サーフェスごとにはできない）
 
+### 使う GPU の選び方
+
+**決定：GPU が何枚かある環境（ノート PC の内蔵と外付けなど）で、どれを使うかを `LonasConfig::power_preference` で指定する。**wgpu の型は出さず、Lonas の型にする。
+
+```rust
+pub enum PowerPreference {
+    Auto,            // 電力を考えずに選ぶ（wgpu の PowerPreference::None）
+    LowPower,        // 電力の少ない物（多くは内蔵の GPU）を先に選ぶ
+    HighPerformance, // 速い物（多くは外付けの GPU）を先に選ぶ
+}
+
+impl GpuContext {
+    pub fn adapter_name(&self) -> String; // 使っている GPU の名前（ドライバーが名乗るもの）
+    pub fn backend(&self) -> Backend;     // 実際に選ばれた API（Auto は返さない）
+}
+```
+
+- **`Auto` は wgpu の `None` にする。**電力で並べ替えず、wgpu が見つけた順の最初の物を使う。多くの環境で、OS やドライバーが既定にしている物（DirectX 12 では DXGI の並びの最初。多くは画面のつながった GPU）になる
+  - 却下案：`Auto` を今までと同じ `HighPerformance` にする（「自動」と「高性能」が同じになり、使う側が 3 つを並べる意味がなくなる）
+- `GpuContext::new` の時に決まる。実行中には変えられない（変えるには `GpuContext` を作り直す）。アダプターを選び直すと、デバイス・ヒープ・パイプラインなどすべてを作り直すことになるため
+- 選び方に合う物が `compatible_surface`（最初のサーフェス）を描けなければ、次の候補を使う（wgpu の動き）。そのため指定は「先に選ぶ」であって、必ずその種類になるとは限らない。実際に選ばれた物は `adapter_name()` / `backend()` で読む（設定の画面に「今使っている物」を出す用途）
+- この項目を足す前の Lonas は `HighPerformance` に決め打ちしていた。同じ動きにするには `HighPerformance` を渡す
+
 ### ウィンドウとイベントループ
 
 **決定：ウィンドウとイベントループは Lonas が持たない。`winit` などの外部ライブラリ（ユーザー側）が所有する。**
@@ -947,7 +972,11 @@ impl GpuContext {
     ) -> Result<SurfaceId, LonasError>;
     pub fn remove_surface(&mut self, surface: SurfaceId); // §11 複数ウィンドウ
     pub fn resize(&mut self, surface: SurfaceId, width: u32, height: u32);
-    pub fn surface_size(&self, surface: SurfaceId) -> Vector2f; // resize で通知された大きさ（ピクセル）
+    pub fn surface_size(&self, surface: SurfaceId) -> Vector2f; // resize で通知された大きさ（ピクセル）。描く解像度の倍率によらない
+    pub fn set_render_scale(&mut self, surface: SurfaceId, scale: f32); // §11 描く解像度
+    pub fn render_scale(&self, surface: SurfaceId) -> f32;
+    pub fn adapter_name(&self) -> String; // §8 使う GPU の選び方
+    pub fn backend(&self) -> Backend;
     pub fn begin_frame(&mut self);
     // デバイスが失われたら Err(DeviceLost)（§12 デバイスの喪失）
     // draw_managers には、そのフレームで使う DrawManager* を 1 回ずつ渡す。surfaces はそれを DrawView で指す（§11 複数ウィンドウ）
@@ -1700,7 +1729,7 @@ impl DrawManager3D {
   - 同じ `DrawManager*` でもフレームによって描くサーフェスが変わり得るため、大きさはカメラではなくサーフェスの値として扱う
   - ユーザーはリサイズのときに `gpu.resize` だけを呼べばよい
   - `view_projection()` は描く大きさを引数に取る。`gpu.surface_size(surface)` で取得した値を渡す
-  - シェーダーに渡す `Camera::viewport_size`（§11 シェーダーとの約束事）は、描くサーフェスの大きさ
+  - シェーダーに渡す `Camera::viewport_size`（§11 シェーダーとの約束事）は、描く絵の画素の数。描く解像度の倍率が 1 ならサーフェスの大きさ、そうでなければそれに倍率を掛けた大きさ（§11 描く解像度）
   - 却下案：`viewport_size: Option<Vector2f>` にし、`None` ならサーフェスに合わせる（画面の一部に描く用途に使えそうだが、大きさだけでは描く位置を指定できず、その機能は別に必要になる）
 - カメラの削除：**`remove_camera(id)` を用意する。**削除済みの `CameraId` を使った場合は **panic**
 
@@ -2236,7 +2265,7 @@ struct Camera {                              // 224 バイト
     view_projection_no_jitter: mat4x4<f32>,  //  64 動きのベクトル用（TAA）
     view: mat4x4<f32>,                       // 128 光の計算など
     position: vec4<f32>,                     // 192 xyz。w = 0
-    viewport_size: vec2<f32>,                // 208 ピクセル
+    viewport_size: vec2<f32>,                // 208 描く絵のピクセル（§11 描く解像度）
     jitter: vec2<f32>,                       // 216 ピクセル。TAA 以外は 0
 }
 ```
@@ -2663,6 +2692,29 @@ gpu.set_anti_aliasing(surface_id, AntiAliasing::Taa)?;
 - 反映時に作り直すもの：描画先（MSAA 用の描画先・後処理用の画像・TAA の履歴）、深度バッファ（サンプル数が変わるため）、パイプライン（MSAA のサンプル数はパイプラインのキーに含まれるため、新しい構成のパイプラインを作る。古いものは使われなくなれば捨てられる、§10 パイプラインのキャッシュ）
 - 対応していない `sample_count` を指定した場合は `Result` のエラー（`GpuContext::new` と同じ）
 - TAA に切り替えた直後は履歴がないため、無効化した状態から始める
+
+### 描く解像度
+
+**決定：サーフェスごとに、描く解像度の倍率を `set_render_scale(surface, scale)` で決められるようにする。**倍率が 1 でないサーフェスは、縦横に倍率を掛けた大きさ（四捨五入。0 でない辺は 1 画素以上）の絵に描き、出す時にサーフェスいっぱいに線形で引き伸ばす。重い画面で描く画素を減らすため（Aevon の「パフォーマンス」の設定の、描く解像度 100・75・50%）
+
+```rust
+gpu.set_render_scale(surface, 0.5); // 反映は次の begin_frame
+gpu.set_render_scale(surface, 1.0); // 今までどおり、サーフェスに直に描く
+```
+
+- **描く側から見た物は倍率 1 の時と同じにする。**座標・カメラ・2D の原点・`surface_size`・切り取りの四角・角の丸い四角・マスクの形は、倍率によらず同じ値で同じ所に出る。使う側は倍率を変えても何も変えずに済む
+  - 投影はサーフェスの大きさで作り、描く絵の大きさは描画先（ビューポート）にだけ効かせる。正規化した座標は同じため、絵が小さくなっても同じ所に出る
+  - 画素で数える物は、描く絵の画素で数える：シェーダーの `Camera::viewport_size`、TAA のずらし、切り取りの scissor、`lonas_clip_coverage` の画素 → カメラの座標の変換。`@builtin(position)` が描く絵の画素のため、これに揃える
+- 描く絵の大きさで作る物：MSAA の描画先・FXAA / TAA の中間の絵・TAA の履歴と動きのベクトル・深度バッファ・マスク。`DrawManager*` の描画と後処理は、サーフェスの代わりに小さい絵に描き、最後に引き伸ばしのパスを 1 回足す
+- 倍率が 1 の時は、今までと同じ道で描き、小さい絵も引き伸ばしのパスも作らない。1 に戻すと小さい絵を捨てる
+- 引き伸ばしはアルファも写す（ブレンドしない）。透かすサーフェス（`AlphaMode`）でも、アルファを掛けた色のまま補間される
+- `clear_color` が `None` のサーフェスは、小さい絵の前のフレームの中身を残す（倍率 1 でサーフェスに描く時と同じ考え方）
+- 倍率を変えると描く絵の大きさが変わるため、TAA の履歴を捨てる（解像度の変更と同じ）
+- 倍率は 0 より大きく 1 以下。それ以外（NaN を含む）は誤用として panic。環境によって失敗することはないため、`Result` は返さない
+- 画面の外の色の絵（§10 色の絵）は倍率の対象にしない（大きさは作った時の値のまま）
+- **どの API（DirectX 12・Vulkan・Metal）でも同じ作りにする。**小さい絵 → サーフェスへの描画のパスで引き伸ばす
+  - 却下案：スワップチェーン（サーフェス）を小さく作り、OS に引き伸ばさせる（DirectX 12 の `DXGI_SCALING_STRETCH` など。Vulkan のスワップチェーンはウィンドウの大きさと同じでなければならず、使えない）
+  - 却下案：倍率を 1 より大きくもできるようにする（描く画素が増えるだけで、今の用途にない。テクスチャの大きさの上限で失敗し得るようになる）
 
 ### 深度バッファ
 

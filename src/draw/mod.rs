@@ -379,7 +379,7 @@ macro_rules! draw_manager {
             pub fn view_projection_in(&self, view: &DrawView, id: CameraId, viewport_size: Vector2f) -> Matrix4f {
                 assert_eq!(view.manager, self.core.id, "別の DrawManager の DrawView です");
                 let camera = self.view_camera(view, id);
-                let frame = self.camera_frame(&camera, viewport_size, Vector2f::ZERO, view.crop);
+                let frame = self.camera_frame(&camera, viewport_size, viewport_size, Vector2f::ZERO, view.crop);
 
                 Matrix4f::from_cols_array(frame.camera.view_projection_no_jitter)
             }
@@ -404,7 +404,7 @@ macro_rules! draw_manager {
                 &self.core
             }
 
-            fn camera_frames(&self, viewport_size: Vector2f, jitter: Vector2f, view: &DrawView) -> Vec<Option<CameraFrame>> {
+            fn camera_frames(&self, viewport_size: Vector2f, pixel_size: Vector2f, jitter: Vector2f, view: &DrawView) -> Vec<Option<CameraFrame>> {
                 let mut cameras: Vec<Option<$camera>> = self.cameras.slots().map(|camera| camera.copied()).collect();
 
                 // 削除済みの CameraId の差し替えは panic（§9 誤用時は panic）
@@ -412,7 +412,7 @@ macro_rules! draw_manager {
                     cameras[self.cameras.slot(id) as usize] = Some(Self::unwrap_view_camera(camera));
                 }
 
-                cameras.iter().map(|camera| camera.map(|camera| self.camera_frame(&camera, viewport_size, jitter, view.crop))).collect()
+                cameras.iter().map(|camera| camera.map(|camera| self.camera_frame(&camera, viewport_size, pixel_size, jitter, view.crop))).collect()
             }
 
             fn camera_slot(&self, id: CameraId) -> u32 {
@@ -442,7 +442,8 @@ impl DrawManager2D {
         Camera2D::projection(self.core.coordinate_system.origin_2d, viewport_size) * camera.view()
     }
 
-    fn camera_frame(&self, camera: &Camera2D, viewport_size: Vector2f, jitter: Vector2f, crop: Option<Crop>) -> CameraFrame {
+    // pixel_size は描く絵の大きさ（画素）。描く解像度の倍率が 1 でなければ viewport_size と違う（§11 描く解像度）
+    fn camera_frame(&self, camera: &Camera2D, viewport_size: Vector2f, pixel_size: Vector2f, jitter: Vector2f, crop: Option<Crop>) -> CameraFrame {
         let origin = self.core.coordinate_system.origin_2d;
         // 切り取る場合は、全体の大きさで投影を作ってから範囲を切り出す
         let projection = match crop {
@@ -451,7 +452,7 @@ impl DrawManager2D {
         };
 
         CameraFrame {
-            camera: GpuCamera::new(camera.view(), projection, camera.position.extend(0.0), viewport_size, jitter),
+            camera: GpuCamera::new(camera.view(), projection, camera.position.extend(0.0), pixel_size, jitter),
             depth_range: [0.0, 1.0],
         }
     }
@@ -479,7 +480,8 @@ impl DrawManager3D {
         self.cameras.get_mut(id).look_at(target, up, handedness);
     }
 
-    fn camera_frame(&self, camera: &Camera3D, viewport_size: Vector2f, jitter: Vector2f, crop: Option<Crop>) -> CameraFrame {
+    // pixel_size は描く絵の大きさ（画素）。描く解像度の倍率が 1 でなければ viewport_size と違う（§11 描く解像度）
+    fn camera_frame(&self, camera: &Camera3D, viewport_size: Vector2f, pixel_size: Vector2f, jitter: Vector2f, crop: Option<Crop>) -> CameraFrame {
         let handedness = self.core.coordinate_system.handedness_3d;
         let projection = match crop {
             Some(crop) => crop.matrix() * camera.projection(handedness, crop.full_size),
@@ -487,7 +489,7 @@ impl DrawManager3D {
         };
 
         CameraFrame {
-            camera: GpuCamera::new(camera.view(), projection, camera.position, viewport_size, jitter),
+            camera: GpuCamera::new(camera.view(), projection, camera.position, pixel_size, jitter),
             depth_range: [camera.near, camera.far],
         }
     }

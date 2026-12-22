@@ -5,7 +5,7 @@ use lonas::lonas::{
     AlphaMode, AntiAliasing, Backend, BindingConfig, BindingSlot, Blend, Camera2D, Camera3D, Color, CoordinateSystemConfig, CullMode,
     DrawManager2D, DrawManager3D, FilterMode, GlyphAtlasConfig, GpuContext, Handedness, Instance2D, Instance3D, InstanceId,
     LonasConfig, LonasError, Matrix4f, MemoryCapacity, MemoryConfig, MemoryUpdateType, MotionVectorFormat, Object2D,
-    Object3D, Origin2D, PresentMode, ProjectionMode, Quaternion, ResourceConfig, ResourceManager, ShaderId, DrawView, SurfaceDraw,
+    Object3D, Origin2D, PowerPreference, PresentMode, ProjectionMode, Quaternion, ResourceConfig, ResourceManager, ShaderId, DrawView, SurfaceDraw,
     SurfaceId, TaaConfig, TextConfig, TextureAtlasConfig, TextureId, PaintType, Vector2f, Vector3f, Vertex, VertexLayout, Visibility,
 };
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
@@ -270,6 +270,7 @@ impl TestApplication {
             culling_2d: true,
             initial_anti_aliasing: AntiAliasing::Msaa { sample_count: 4 },
             backend: Backend::Auto,
+            power_preference: PowerPreference::HighPerformance,
             initial_present_mode: PresentMode::AutoVsync,
             alpha_mode: AlphaMode::Opaque,
             taa: TaaConfig {

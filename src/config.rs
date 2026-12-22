@@ -36,6 +36,8 @@ pub struct LonasConfig {
     pub initial_anti_aliasing: AntiAliasing,
     /// 使う GPU の API（§8）
     pub backend: Backend,
+    /// 使う GPU の選び方（§8 使う GPU の選び方）。GpuContext::new の時に決まり、実行中は変えられない
+    pub power_preference: PowerPreference,
     /// 各サーフェスの最初の Present mode（§8）。実行中は set_present_mode で変更できる
     pub initial_present_mode: PresentMode,
     /// サーフェスの重ね方（§8 サーフェスの重ね方）。GpuContext::new と add_surface で作るすべてのサーフェスがこの値になる
@@ -106,7 +108,7 @@ pub struct BindingConfig {
     pub clips: BindingSlot,
     // インスタンスごとの切り取りの番号（var<storage, read> の array<u32>。instance_order と同じ並び）
     pub instance_clips: BindingSlot,
-    // マスク（texture_2d_array<f32>。サーフェスと同じ大きさで、アルファが濃さ）
+    // マスク（texture_2d_array<f32>。描く絵と同じ大きさ（サーフェスの大きさ × 描く解像度の倍率）で、アルファが濃さ）
     pub masks: BindingSlot,
     // Object2D::bind_texture で結ぶテクスチャ（§10 何枚かのテクスチャ）。lonas::wgsl::textures が宣言する
     // この番号から続けて 17 個を使う：binding + 0〜7 は texture_2d<f32>、+ 8〜15 は sampler、+ 16 は var<uniform> の表
@@ -195,6 +197,17 @@ pub enum Backend {
     DirectX12,
     Metal,
     OpenGl,
+}
+
+// GPU が何枚かある環境（ノート PC の内蔵と外付けなど）で、どれを使うか（§8 使う GPU の選び方）
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum PowerPreference {
+    // 電力を考えずに選ぶ。wgpu が見つけた順の最初の物（多くの環境で、OS・ドライバーが既定にしている物）
+    Auto,
+    // 電力の少ない物（多くは内蔵の GPU）を先に選ぶ
+    LowPower,
+    // 速い物（多くは外付けの GPU）を先に選ぶ
+    HighPerformance,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -398,6 +411,7 @@ pub(crate) mod tests {
             culling_2d: true,
             initial_anti_aliasing: AntiAliasing::None,
             backend: Backend::Auto,
+            power_preference: PowerPreference::HighPerformance,
             initial_present_mode: PresentMode::AutoVsync,
             alpha_mode: AlphaMode::Opaque,
             taa: TaaConfig {

@@ -4,6 +4,7 @@ pub(crate) mod antialiasing;
 pub(crate) mod clip;
 pub(crate) mod frame;
 pub(crate) mod pipeline;
+mod upscale;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -60,6 +61,8 @@ pub(crate) struct Renderer {
     uniform_initial_elements: u32,
     growth_factor: f32,
     post: antialiasing::PostProcess,
+    // 描く解像度の引き伸ばし（§11 描く解像度）
+    upscale: upscale::Upscale,
     strides: Strides,
     // シェーダーを指定していない Object を描かない警告を、一度だけ出す
     warned_missing_shader: HashSet<crate::object::instance_slots::ObjectId>,
@@ -165,6 +168,7 @@ impl Renderer {
             uniform_initial_elements: config.memory.uniform_initial_elements.max(1),
             growth_factor: config.dynamic_growth_factor,
             post: antialiasing::PostProcess::new(device),
+            upscale: upscale::Upscale::new(device),
             strides: Strides {
                 camera: align(crate::wgsl::CAMERA_SIZE as u64),
                 params: align(size_of::<frame::GpuParams>() as u64),
@@ -465,6 +469,18 @@ impl Renderer {
         history_valid: bool,
     ) {
         self.post.record(device, queue, encoder, targets, surface, format, taa, history_valid);
+    }
+
+    // 小さく描いた絵を、サーフェスいっぱいに引き伸ばす（§11 描く解像度）
+    pub(crate) fn upscale(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        source: &wgpu::TextureView,
+        surface: &wgpu::TextureView,
+        format: wgpu::TextureFormat,
+    ) {
+        self.upscale.record(device, encoder, source, surface, format);
     }
 
     pub(crate) fn collect_unused(&mut self, frame: u64, unused_frames: u32) {

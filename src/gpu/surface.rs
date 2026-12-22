@@ -42,6 +42,20 @@ pub(crate) struct SurfaceState {
     pub history_invalidated: bool,
     // このサーフェスのマスク（§10 切り取り）
     pub masks: super::mask::SurfaceMasks,
+    // 描く解像度の倍率（§11 描く解像度）。1 ならサーフェスに直に描く
+    render_scale: f32,
+    pending_render_scale: Option<f32>,
+    // 倍率が 1 でない時に描く、小さい絵。倍率が 1 なら持たない
+    scaled: Option<ScaledImage>,
+}
+
+// 描く解像度の倍率が 1 でないサーフェスの、小さい絵（§11 描く解像度）
+struct ScaledImage {
+    size: (u32, u32),
+    format: wgpu::TextureFormat,
+    // view の元の絵
+    _texture: wgpu::Texture,
+    view: wgpu::TextureView,
 }
 
 impl SurfaceState {
@@ -110,6 +124,9 @@ impl SurfaceState {
             pending_anti_aliasing: None,
             history_invalidated: true,
             masks: Default::default(),
+            render_scale: 1.0,
+            pending_render_scale: None,
+            scaled: None,
         }
     }
 
@@ -150,8 +167,28 @@ impl SurfaceState {
         self.pending_anti_aliasing = Some(anti_aliasing);
     }
 
+    pub(crate) fn set_render_scale(&mut self, scale: f32) {
+        self.pending_render_scale = Some(scale);
+    }
+
+    // 反映済みの倍率
+    pub(crate) fn render_scale(&self) -> f32 {
+        self.render_scale
+    }
+
+    // resize で通知された大きさに倍率を掛けた、描く絵の大きさ（画素）。0 の辺は 0 のまま（描かない）
+    pub(crate) fn render_size(&self) -> (u32, u32) {
+        scale_size(self.requested_size, self.render_scale)
+    }
+
     // begin_frame で、溜まった変更を反映する。1 フレームに何度 resize されても作り直しは 1 回
     pub(crate) fn apply_pending(&mut self, device: &wgpu::Device) {
+        if let Some(scale) = self.pending_render_scale.take() {
+            // 描く絵の大きさが変わるため、解像度の変更と同じく TAA の履歴を無効化する
+            self.history_invalidated |= scale != self.render_scale;
+            self.render_scale = scale;
+        }
+
         if let Some(anti_aliasing) = self.pending_anti_aliasing.take() {
             // 切り替えた直後は履歴がないため、無効化した状態から始める（§11 実行中の切り替え）
             self.history_invalidated |= anti_aliasing != self.anti_aliasing;
@@ -231,13 +268,40 @@ impl SurfaceState {
     }
 
     // 描画先の大きさ・アンチエイリアスの方式に合わせて、深度バッファなどを用意する。作り直したら true（TAA の履歴がない）
+    // 倍率が 1 でなければ、描く絵の大きさで作り、小さい絵も用意する（§11 描く解像度）
     pub(crate) fn prepare_targets(&mut self, device: &wgpu::Device, motion_format: MotionVectorFormat, draws_3d: bool) -> bool {
         let format = self.format();
-        FrameTargets::ensure(&mut self.targets, device, self.current_size, self.anti_aliasing, format, motion_format, draws_3d)
+        let size = scale_size(self.current_size, self.render_scale);
+
+        if self.render_scale == 1.0 {
+            self.scaled = None;
+        } else {
+            let size = (size.0.max(1), size.1.max(1));
+
+            if !self.scaled.as_ref().is_some_and(|scaled| scaled.size == size && scaled.format == format) {
+                self.scaled = Some(ScaledImage::new(device, size, format));
+            }
+        }
+
+        FrameTargets::ensure(&mut self.targets, device, size, self.anti_aliasing, format, motion_format, draws_3d)
     }
 
-    pub(crate) fn targets(&mut self) -> &mut FrameTargets {
-        self.targets.as_mut().expect("prepare_targets を先に呼ぶこと")
+    // テストで、小さい絵の大きさ（倍率が 1 なら None）
+    #[cfg(test)]
+    pub(crate) fn scaled_size(&self) -> Option<(u32, u32)> {
+        self.scaled.as_ref().map(|scaled| scaled.size)
+    }
+
+    // 小さい絵（倍率が 1 なら None）
+    pub(crate) fn scaled_view(&self) -> Option<&wgpu::TextureView> {
+        self.scaled.as_ref().map(|scaled| &scaled.view)
+    }
+
+    // DrawManager* と後処理が描く先。倍率が 1 ならサーフェスそのもの、そうでなければ小さい絵（prepare_targets の後に呼ぶ）
+    pub(crate) fn targets_and_view<'a>(&'a mut self, acquired: &'a Acquired) -> (&'a mut FrameTargets, &'a wgpu::TextureView) {
+        let view = self.scaled.as_ref().map_or(&acquired.view, |scaled| &scaled.view);
+
+        (self.targets.as_mut().expect("prepare_targets を先に呼ぶこと"), view)
     }
 
     // テストで、描いた画像を RGBA の行の並びとして読み戻す
@@ -274,6 +338,36 @@ impl SurfaceState {
             })
             .collect()
     }
+}
+
+impl ScaledImage {
+    fn new(device: &wgpu::Device, size: (u32, u32), format: wgpu::TextureFormat) -> Self {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Lonas scaled"),
+            size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            // 描いて、引き伸ばす時に読む
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+
+        Self { size, format, _texture: texture, view }
+    }
+}
+
+// 大きさに倍率を掛ける。四捨五入し、0 でない辺は 1 画素以上にする
+pub(crate) fn scale_size(size: (u32, u32), scale: f32) -> (u32, u32) {
+    if scale == 1.0 {
+        return size;
+    }
+
+    let scale_side = |side: u32| if side == 0 { 0 } else { ((side as f32 * scale).round() as u32).max(1) };
+
+    (scale_side(size.0), scale_side(size.1))
 }
 
 #[cfg(test)]
@@ -328,6 +422,14 @@ fn resolve_alpha_mode(mode: AlphaMode, supported: &[wgpu::CompositeAlphaMode]) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scale_size_rounds_and_keeps_zero() {
+        assert_eq!(scale_size((1920, 1080), 1.0), (1920, 1080));
+        assert_eq!(scale_size((1920, 1080), 0.75), (1440, 810));
+        assert_eq!(scale_size((1921, 1081), 0.5), (961, 541));
+        assert_eq!(scale_size((1, 0), 0.5), (1, 0));
+    }
 
     #[test]
     fn opaque_always_resolves() {
