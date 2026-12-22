@@ -58,6 +58,7 @@ fn style(font: FontId, size: f32) -> TextStyle {
         bold_weight: 0.03,
         outline_width: 0.05,
         orientation: Orientation::Horizontal,
+        features: Vec::new(),
     }
 }
 

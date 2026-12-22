@@ -23,7 +23,7 @@ pub use crate::resource::{ResourceConfig, ResourceManager, ShaderId, TextureId};
 pub use crate::resource::FontId;
 #[cfg(feature = "text")]
 pub use crate::text::{
-    FontFamily, Formatted, GlyphMethod, Hinting, GlyphStyle, LineDecoration, LineHeight, LineKind, NamedColor, Orientation, PlacedGlyph,
+    FontAxis, FontFamily, FontFeature, FontVariation, Formatted, GlyphMethod, Hinting, GlyphStyle, LineDecoration, LineHeight, LineKind, NamedColor, Orientation, PlacedGlyph,
     PlacedLine, ResetTarget, Shadow, TextAlign, TextConfig, TextFormat, TextFormatError, TextLayout, TextObject, TextRow,
     TextStyle, TextWrite, YAxis, write_text,
 };

@@ -10,7 +10,7 @@ use unicode_linebreak::{BreakOpportunity, linebreaks};
 use crate::color::Color;
 use crate::math::{Rect, Vector2f};
 use crate::resource::{FontId, ResourceManager};
-use crate::text::font::{Face, FontFamily, FontMetrics, is_default_ignorable};
+use crate::text::font::{Face, FontFamily, FontFeature, FontMetrics, is_default_ignorable};
 use crate::text::format::{Formatted, LineDecoration, ResetTarget, Shadow, TextFormat, Token};
 
 // 整形の設定。書き込みの設定（色・位置など）は TextWrite に置く
@@ -33,6 +33,8 @@ pub struct TextStyle {
     // 横書きか縦書きか（§13 縦書き）。縦書きでは max_width は 1 行（列）の長さ、align は上・中・下、
     // line_height は列の送り、letter_spacing は字の縦の間になる
     pub orientation: Orientation,
+    // 整形に渡す OpenType の機能（§13 OpenType の機能）。全部の字に効く。同じ機能は後の方が勝つ
+    pub features: Vec<FontFeature>,
 }
 
 // 書く向き（§13 縦書き）
@@ -838,7 +840,13 @@ impl Layouter<'_> {
         buffer.set_direction(direction);
 
         let shaper = ShaperFont::new(&font.font);
-        harfrust::shape(&shaper, &mut buffer, ShapeOptions::new()).expect("HarfRust の整形に失敗しました");
+        let features: Vec<harfrust::Feature> = self
+            .style
+            .features
+            .iter()
+            .map(|feature| harfrust::Feature::new(harfrust::Tag::new(&feature.tag), feature.value, ..))
+            .collect();
+        harfrust::shape(&shaper, &mut buffer, ShapeOptions::new().features(&features)).expect("HarfRust の整形に失敗しました");
 
         buffer
             .glyph_infos()

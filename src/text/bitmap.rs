@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 
-use skrifa::instance::{LocationRef, Size};
+use skrifa::instance::Size;
 use skrifa::outline::{DrawSettings, Engine, HintingInstance, HintingOptions, SmoothMode, Target};
 use skrifa::{FontRef, GlyphId, MetadataProvider};
 use zeno::{Command, Fill, Format, Mask, Point};
@@ -231,12 +231,12 @@ impl BitmapCache {
         let mut recorder = Recorder::default();
 
         let drawn = match key.hinting {
-            Hinting::None => glyph.draw(DrawSettings::unhinted(size, LocationRef::default()), &mut recorder),
+            Hinting::None => glyph.draw(DrawSettings::unhinted(size, font.location()), &mut recorder),
             Hinting::Light => {
                 let instance = match self.hinting.entry((key.font, key.pixel_size)) {
                     std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                     std::collections::hash_map::Entry::Vacant(entry) => {
-                        let Ok(instance) = HintingInstance::new(&outlines, size, LocationRef::default(), light_hinting()) else {
+                        let Ok(instance) = HintingInstance::new(&outlines, size, font.location(), light_hinting()) else {
                             return RasterGlyph::default();
                         };
                         entry.insert(instance)
@@ -284,7 +284,7 @@ fn generate_distance(font: &FontData, key: &BitmapKey, distance: DistanceSetting
     };
     let mut recorder = Recorder::default();
 
-    if glyph.draw(DrawSettings::unhinted(Size::unscaled(), LocationRef::default()), &mut recorder).is_err() {
+    if glyph.draw(DrawSettings::unhinted(Size::unscaled(), font.location()), &mut recorder).is_err() {
         return RasterGlyph::default();
     }
 

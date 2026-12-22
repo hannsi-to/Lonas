@@ -40,6 +40,7 @@ fn vertical(families: Vec<FontFamily>, max_width: Option<f32>) -> TextStyle {
         bold_weight: 0.03,
         outline_width: 0.05,
         orientation: Orientation::Vertical,
+        features: Vec::new(),
     }
 }
 

@@ -8,6 +8,29 @@ use skrifa::raw::types::{F48Dot16, Tag};
 
 use crate::resource::FontId;
 
+// 可変フォントの軸（§13 可変フォントの軸）。値は使う人の空間（wght なら 100〜900 など）
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct FontAxis {
+    pub tag: [u8; 4],
+    pub min: f32,
+    pub default: f32,
+    pub max: f32,
+}
+
+// 軸の位置（§13 可変フォントの軸）。register_font_variant に渡す
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct FontVariation {
+    pub tag: [u8; 4],
+    pub value: f32,
+}
+
+// OpenType の機能（§13 OpenType の機能）。value が 0 なら切る、1 以上なら入れる（代わりの字の番号）
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct FontFeature {
+    pub tag: [u8; 4],
+    pub value: u32,
+}
+
 // 行送り・線の位置。em を 1 とした単位で、y は上向き（フォントの座標のまま）
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub(crate) struct FontMetrics {
@@ -53,6 +76,39 @@ impl FontData {
         let has_vmtx = FontRef::from_index(bytes.as_slice(), 0).is_ok_and(|font| font.table_data(Tag::new(b"vmtx")).is_some());
 
         Some(Self { bytes, font, units_per_em: units_per_em as f32, metrics, obfuscation_glyphs, has_vmtx })
+    }
+
+    // 同じバイト列で、軸の位置だけを変えた書体（§13 可変フォントの軸）。軸の無いフォントでは同じ形
+    // 知らない軸は無視し、範囲の外の値は軸の端に寄せる
+    pub(crate) fn variant(&self, variations: &[FontVariation]) -> Self {
+        let font = self
+            .font
+            .instance_builder()
+            .variations(variations.iter().map(|variation| (Tag::new(&variation.tag), variation.value)))
+            .build();
+        let metrics = read_metrics(&font, self.units_per_em);
+        Self {
+            bytes: Arc::clone(&self.bytes),
+            font,
+            units_per_em: self.units_per_em,
+            metrics,
+            obfuscation_glyphs: self.obfuscation_glyphs.clone(),
+            has_vmtx: self.has_vmtx,
+        }
+    }
+
+    // 可変フォントの軸。可変でなければ空
+    pub(crate) fn axes(&self) -> Vec<FontAxis> {
+        self.font
+            .axes()
+            .iter()
+            .map(|axis| FontAxis { tag: axis.tag().to_be_bytes(), min: axis.min_value(), default: axis.default_value(), max: axis.max_value() })
+            .collect()
+    }
+
+    // 輪郭を取り出す時の軸の位置
+    pub(crate) fn location(&self) -> skrifa::instance::LocationRef<'_> {
+        skrifa::instance::LocationRef::new(self.font.normalized_coords())
     }
 
     // cmap にある字か。Default_Ignorable の文字は見ない（§13 フォントの組とフォールバック）
