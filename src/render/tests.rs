@@ -1894,3 +1894,201 @@ fn io_surface_4k_is_copied_on_gpu() {
         assert_eq!(*texel, [r, g, b, a], "({x}, {y}) の画素");
     }
 }
+
+// ---- 描く解像度（§11 描く解像度）----
+
+// 倍率を決める。反映は次の begin_frame（draw_* の中で呼ぶ）
+fn set_scale(scene: &mut Scene, scale: f32) {
+    scene.gpu.set_render_scale(scene.surface, scale);
+}
+
+// 赤の正方形（0〜32）が、倍率 0.5 で 32 × 32 の絵に描かれ、面（64 × 64）いっぱいに線形で引き伸ばされる
+#[test]
+fn render_scale_half_is_stretched_to_full_surface() {
+    let Some(mut scene) = scene(SHADER_2D) else { return };
+    let mut manager = manager_2d(&mut scene);
+    let mut square = square_object_2d(&scene, Color::rgb(1.0, 0.0, 0.0), Vector2f::ZERO);
+
+    // 倍率 1 では小さい絵を作らない
+    let full = draw_2d(&mut scene, &mut manager, &mut [&mut square], 32.0);
+    assert_eq!(scene.gpu.scaled_size(scene.surface), None);
+
+    set_scale(&mut scene, 0.5);
+    let pixels = draw_2d(&mut scene, &mut manager, &mut [&mut square], 32.0);
+    assert_eq!(scene.gpu.scaled_size(scene.surface), Some((SIZE / 2, SIZE / 2)));
+    // 座標とカメラは倍率 1 の時と同じ。読み戻すのは面の大きさの絵
+    assert_eq!(pixels.len(), (SIZE * SIZE) as usize);
+    assert_eq!(scene.gpu.surface_size(scene.surface), Vector2f::new(SIZE as f32, SIZE as f32));
+    assert_color(pixel(&pixels, 8, 8), [255, 0, 0], "左上は赤");
+    assert_color(pixel(&pixels, 28, 28), [255, 0, 0], "正方形の右下の内側");
+    assert_color(pixel(&pixels, 48, 48), [0, 0, 0], "右下はクリアの色");
+    assert_color(pixel(&pixels, 63, 63), [0, 0, 0], "右下の隅もクリアの色（面いっぱいに出ている）");
+    // 線形の拡大：境目（x = 31・32）は赤と黒の間の色。倍率 1 では白か黒のどちらか
+    for x in [31, 32] {
+        let [r, ..] = pixel(&pixels, x, 8);
+        assert!(r > 20 && r < 250, "x = {x} の境目が混ざっていません: {r}");
+    }
+    assert_color(pixel(&full, 31, 8), [255, 0, 0], "倍率 1 の境目の内側");
+    assert_color(pixel(&full, 32, 8), [0, 0, 0], "倍率 1 の境目の外側");
+
+    // 1 に戻すと小さい絵を捨て、今までと同じ絵になる
+    set_scale(&mut scene, 1.0);
+    let pixels = draw_2d(&mut scene, &mut manager, &mut [&mut square], 32.0);
+    assert_eq!(scene.gpu.scaled_size(scene.surface), None);
+    assert_eq!(pixels, full);
+}
+
+// 0.75：大きさは四捨五入（64 × 0.75 = 48）
+#[test]
+fn render_scale_three_quarters() {
+    let Some(mut scene) = scene(SHADER_2D) else { return };
+    let mut manager = manager_2d(&mut scene);
+    let mut square = square_object_2d(&scene, Color::rgb(0.0, 1.0, 0.0), Vector2f::new(16.0, 16.0));
+
+    set_scale(&mut scene, 0.75);
+    let pixels = draw_2d(&mut scene, &mut manager, &mut [&mut square], 32.0);
+    assert_eq!(scene.gpu.scaled_size(scene.surface), Some((48, 48)));
+    assert_color(pixel(&pixels, 32, 32), [0, 255, 0], "正方形（16〜48）の中");
+    assert_color(pixel(&pixels, 8, 8), [0, 0, 0], "正方形の外（左上）");
+    assert_color(pixel(&pixels, 56, 56), [0, 0, 0], "正方形の外（右下）");
+}
+
+// どのアンチエイリアスでも、同じ所に描かれる（MSAA・FXAA・TAA の絵は小さい絵の大きさで作る）
+#[test]
+fn render_scale_works_with_each_anti_aliasing() {
+    let Some(mut scene) = scene(SHADER_2D) else { return };
+    let mut manager = manager_2d(&mut scene);
+    let mut square = square_object_2d(&scene, Color::rgb(1.0, 0.0, 0.0), Vector2f::ZERO);
+
+    set_scale(&mut scene, 0.5);
+
+    for mode in [AntiAliasing::None, AntiAliasing::Msaa { sample_count: 4 }, AntiAliasing::Fxaa, AntiAliasing::Taa] {
+        scene.gpu.set_anti_aliasing(scene.surface, mode).unwrap();
+
+        let mut pixels = Vec::new();
+        for _ in 0..4 {
+            pixels = draw_2d(&mut scene, &mut manager, &mut [&mut square], 32.0);
+        }
+
+        assert_eq!(scene.gpu.scaled_size(scene.surface), Some((SIZE / 2, SIZE / 2)), "{mode:?}");
+        assert_color(pixel(&pixels, 12, 12), [255, 0, 0], &format!("{mode:?}：正方形の中"));
+        assert_color(pixel(&pixels, 48, 48), [0, 0, 0], &format!("{mode:?}：正方形の外"));
+        assert_color(pixel(&pixels, 12, 52), [0, 0, 0], &format!("{mode:?}：正方形の下"));
+    }
+}
+
+// 3D：深度の絵も小さい絵の大きさで作る
+#[test]
+fn render_scale_works_with_3d_depth() {
+    let Some(mut scene) = scene(SHADER_3D) else { return };
+    let mut manager = manager_3d(&mut scene);
+    let mut near = quad_3d(&scene, Color::rgb(1.0, 0.0, 0.0), 0.0, Blend::Opaque);
+    let mut far = quad_3d(&scene, Color::rgb(0.0, 0.0, 1.0), -1.0, Blend::Opaque);
+
+    set_scale(&mut scene, 0.5);
+    let pixels = draw_3d(&mut scene, &mut manager, &mut [&mut near, &mut far]);
+    assert_color(pixel(&pixels, SIZE / 2, SIZE / 2), [255, 0, 0], "手前が見える");
+    assert_color(pixel(&pixels, 1, 1), [0, 0, 0], "隅はクリアの色");
+}
+
+// 切り取り（四角・角の丸い四角）は、倍率 1 の時と同じ座標で効く
+#[test]
+fn render_scale_keeps_clip_coordinates() {
+    let Some(mut scene) = clip_scene() else { return };
+    let mut manager = manager_2d(&mut scene);
+    let mut object = clipped_object(&scene, Color::WHITE);
+    object.clip_rect(Some(Rect::new(0.0, 0.0, 32.0, 64.0)));
+    object.clip_rounded(&[RoundedRect::uniform(Rect::new(8.0, 8.0, 48.0, 48.0), 16.0)]);
+
+    set_scale(&mut scene, 0.5);
+    let pixels = draw_2d(&mut scene, &mut manager, &mut [&mut object], 64.0);
+    assert_color(pixel(&pixels, 24, 32), [255, 255, 255], "両方の内側");
+    assert_color(pixel(&pixels, 48, 32), [0, 0, 0], "四角の外");
+    assert_color(pixel(&pixels, 3, 32), [0, 0, 0], "角の丸い四角の外");
+    assert_color(pixel(&pixels, 10, 10), [0, 0, 0], "丸めた角の外");
+}
+
+// マスクは小さい絵の大きさで作り、倍率 1 の時と同じ所を切り取る（MSAA と一緒に）
+#[test]
+fn render_scale_keeps_masks() {
+    let Some(mut scene) = clip_scene() else { return };
+    let mut manager = manager_2d(&mut scene);
+    let mut mask_manager = manager_2d(&mut scene);
+    let mask = scene.gpu.create_mask_target(scene.surface);
+    let mut shape = square_object_2d(&scene, Color::WHITE, Vector2f::new(32.0, 0.0));
+    let mut object = clipped_object(&scene, Color::WHITE);
+    object.mask(Some((mask, false)));
+
+    set_scale(&mut scene, 0.5);
+    scene.gpu.set_anti_aliasing(scene.surface, AntiAliasing::Msaa { sample_count: 4 }).unwrap();
+    scene.gpu.begin_frame();
+    shape.begin();
+    square_2d(&mut shape, 32.0);
+    shape.end(&mut mask_manager);
+    object.begin();
+    square_2d(&mut object, 64.0);
+    object.end(&mut manager);
+    scene
+        .gpu
+        .end_frame(
+            &mut scene.resources,
+            &[SurfaceDraw {
+                surface: scene.surface,
+                clear_color: Some(Color::BLACK),
+                views: &[DrawView::new(&manager)],
+                masks: &[MaskDraw { target: mask, views: &[DrawView::new(&mask_manager)] }],
+            }],
+            &mut [&mut manager, &mut mask_manager],
+        )
+        .unwrap();
+    let pixels = scene.gpu.read_pixels(scene.surface);
+
+    assert_color(pixel(&pixels, 48, 8), [255, 255, 255], "マスクの形（32〜64, 0〜32）の中");
+    assert_color(pixel(&pixels, 16, 8), [0, 0, 0], "マスクの形の外（左）");
+    assert_color(pixel(&pixels, 48, 48), [0, 0, 0], "マスクの形の外（下）");
+    let textures = scene.gpu.surface_masks(scene.surface).textures().unwrap();
+    assert_eq!(textures.texture().size(), wgpu::Extent3d { width: SIZE / 2, height: SIZE / 2, depth_or_array_layers: 1 });
+}
+
+// 透明：アルファも引き伸ばしで写る（透明にクリアした所は透明のまま）
+#[test]
+fn render_scale_keeps_alpha() {
+    let Some(mut scene) = scene(SHADER_2D) else { return };
+    let mut manager = manager_2d(&mut scene);
+    let mut square = square_object_2d(&scene, Color::new(1.0, 0.0, 0.0, 1.0), Vector2f::ZERO);
+
+    set_scale(&mut scene, 0.5);
+    scene.gpu.begin_frame();
+    square.begin();
+    square_2d(&mut square, 32.0);
+    square.end(&mut manager);
+    scene
+        .gpu
+        .end_frame(
+            &mut scene.resources,
+            &[SurfaceDraw { surface: scene.surface, clear_color: Some(Color::new(0.0, 0.0, 0.0, 0.0)), views: &[DrawView::new(&manager)], masks: &[] }],
+            &mut [&mut manager],
+        )
+        .unwrap();
+    let pixels = scene.gpu.read_pixels(scene.surface);
+
+    assert_eq!(pixel(&pixels, 8, 8), [255, 0, 0, 255], "正方形は不透明");
+    assert_eq!(pixel(&pixels, 48, 48), [0, 0, 0, 0], "透明にクリアした所は透明");
+}
+
+// クリアしないサーフェスは、前のフレームの小さい絵の中身を残す
+#[test]
+fn render_scale_without_clear_keeps_previous_frame() {
+    let Some(mut scene) = scene(SHADER_2D) else { return };
+    let mut manager = manager_2d(&mut scene);
+    let mut square = square_object_2d(&scene, Color::rgb(1.0, 0.0, 0.0), Vector2f::ZERO);
+
+    set_scale(&mut scene, 0.5);
+    draw_2d(&mut scene, &mut manager, &mut [&mut square], 32.0);
+    scene.gpu.begin_frame();
+    scene.gpu.end_frame(&mut scene.resources, &[SurfaceDraw { surface: scene.surface, clear_color: None, views: &[], masks: &[] }], &mut []).unwrap();
+    let pixels = scene.gpu.read_pixels(scene.surface);
+
+    assert_color(pixel(&pixels, 8, 8), [255, 0, 0], "前のフレームの赤");
+    assert_color(pixel(&pixels, 48, 48), [0, 0, 0], "前のフレームの黒");
+}

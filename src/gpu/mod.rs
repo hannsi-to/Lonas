@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 
-use crate::config::{AlphaMode, AntiAliasing, Backend, LonasConfig, PresentMode};
+use crate::config::{AlphaMode, AntiAliasing, Backend, LonasConfig, PowerPreference, PresentMode};
 use crate::error::LonasError;
 use crate::math::Vector2f;
 use crate::resource::ResourceManager;
@@ -41,10 +41,13 @@ pub(crate) mod sealed {
         fn core(&mut self) -> &mut crate::draw::DrawManagerCore;
         fn core_ref(&self) -> &crate::draw::DrawManagerCore;
         // 描くサーフェスの大きさから求めた、カメラの番号ごとの値。view で差し替えたカメラと切り取りを使う
-        // jitter は TAA のカメラのずらし（ピクセル）。TAA 以外は 0
+        // 投影は viewport_size（サーフェスの大きさ）で作り、シェーダーに渡す Camera::viewport_size は pixel_size（描く絵の画素の数）にする
+        // 2 つが違うのは、描く解像度の倍率が 1 でないサーフェス（§11 描く解像度）
+        // jitter は TAA のカメラのずらし（描く絵のピクセル）。TAA 以外は 0
         fn camera_frames(
             &self,
             viewport_size: crate::math::Vector2f,
+            pixel_size: crate::math::Vector2f,
             jitter: crate::math::Vector2f,
             view: &crate::draw::DrawView,
         ) -> Vec<Option<crate::draw::CameraFrame>>;
@@ -185,7 +188,7 @@ impl GpuContext {
     ) -> Result<Self, LonasError> {
         let adapter = instance
             .request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
+                power_preference: to_wgpu_power_preference(config.power_preference),
                 compatible_surface,
                 ..Default::default()
             })
@@ -263,7 +266,7 @@ impl GpuContext {
         }
     }
 
-    // サーフェスと同じ大きさのマスクを作る（§10 切り取り）。大きさはサーフェスについていく
+    // サーフェスと同じ大きさのマスクを作る（§10 切り取り）。大きさはサーフェスの描く絵（§11 描く解像度）についていく
     // 描くものは end_frame の SurfaceDraw::masks で渡し、Object2D::mask で使う。画像は 1 画素 4 バイトで、アルファを濃さとして使う
     pub fn create_mask_target(&mut self, surface: SurfaceId) -> MaskTargetId {
         self.check_surface(surface);
@@ -347,6 +350,21 @@ impl GpuContext {
         self.surface_mut(surface).set_anti_aliasing(anti_aliasing);
 
         Ok(())
+    }
+
+    // 描く解像度の倍率（§11 描く解像度）。反映は次の begin_frame
+    // 1 でなければ、縦横に倍率を掛けた大きさ（四捨五入）の絵に描き、出す時にサーフェスいっぱいに線形で引き伸ばす
+    // 座標・カメラ・2D の原点・surface_size は倍率 1 の時と同じ。マスク・深度・アンチエイリアスの絵は描く絵の大きさで作る
+    // シェーダーの Camera::viewport_size は描く絵の大きさ（画素）になる。1 にすると、今までどおりサーフェスに直に描く（余計な絵を作らない）
+    // scale は 0 より大きく 1 以下。それ以外（NaN を含む）は誤用として panic
+    pub fn set_render_scale(&mut self, surface: SurfaceId, scale: f32) {
+        assert!(scale > 0.0 && scale <= 1.0, "set_render_scale の倍率は 0 より大きく 1 以下にしてください（{scale}）");
+        self.surface_mut(surface).set_render_scale(scale);
+    }
+
+    // 反映済みの描く解像度の倍率（§11 描く解像度）。set_render_scale の値は、次の begin_frame の後に返る
+    pub fn render_scale(&self, surface: SurfaceId) -> f32 {
+        self.surface(surface).render_scale()
     }
 
     // カメラのカット。そのサーフェスの TAA の履歴を無効化する（§11）
@@ -528,7 +546,7 @@ impl GpuContext {
                     .iter()
                     .map(|view| {
                         let manager = &mut draw_managers[index_of[&view.manager]];
-                        let cameras = manager.camera_frames(viewport, Vector2f::ZERO, view);
+                        let cameras = manager.camera_frames(viewport, viewport, Vector2f::ZERO, view);
                         let camera_slots: Vec<u32> =
                             manager.core_ref().draw_commands.iter().map(|command| manager.camera_slot(command.settings.camera)).collect();
 
@@ -556,8 +574,11 @@ impl GpuContext {
         for draw in surfaces {
             let surface = self.surfaces.get_mut(draw.surface.0).expect("end_frame の最初に確かめた");
             let (width, height) = surface.size();
+            // 投影はサーフェスの大きさで作り、描く絵は倍率を掛けた大きさにする（§11 描く解像度）
             let viewport = Vector2f::new(width.max(1) as f32, height.max(1) as f32);
-            let target_size = (width.max(1), height.max(1));
+            let (render_width, render_height) = surface.render_size();
+            let target_size = (render_width.max(1), render_height.max(1));
+            let pixel_size = Vector2f::new(target_size.0 as f32, target_size.1 as f32);
             let anti_aliasing = surface.anti_aliasing;
             let sample_count = render::antialiasing::sample_count(anti_aliasing);
             let target = TargetFormat {
@@ -577,7 +598,7 @@ impl GpuContext {
             let masks_view = surface.masks.textures().map(|textures| &textures.array_view);
             let mut prepare_view = |view: &DrawView, target: TargetFormat, jitter: Vector2f, clip: render::ClipContext<'_>| {
                 let manager = &mut draw_managers[index_of[&view.manager]];
-                let cameras = manager.camera_frames(viewport, jitter, view);
+                let cameras = manager.camera_frames(viewport, pixel_size, jitter, view);
                 let commands = &manager.core().draw_commands;
                 let camera_ids: Vec<_> = commands.iter().map(|command| command.settings.camera).collect();
                 let camera_slots: Vec<u32> = camera_ids.into_iter().map(|id| manager.camera_slot(id)).collect();
@@ -724,7 +745,8 @@ impl GpuContext {
             let recreated = surface.prepare_targets(&self.device, motion_format, draws_3d);
             let history_valid = !recreated && !surface.history_invalidated;
             let format = surface.format();
-            let targets = surface.targets();
+            // 倍率が 1 でなければ、サーフェスでなく小さい絵に描き、最後に引き伸ばす（§11 描く解像度）
+            let (targets, draw_view) = surface.targets_and_view(&acquired);
             let mut color_load = match draw.clear_color {
                 Some(color) => wgpu::LoadOp::Clear(to_wgpu_color(color)),
                 None => wgpu::LoadOp::Load,
@@ -736,7 +758,7 @@ impl GpuContext {
 
             for index in 0..pass_count {
                 let manager = draw.views.get(index).map(|view| draw_managers[index_of[&view.manager]].core());
-                let pass_targets = targets.pass_targets(&acquired.view);
+                let pass_targets = targets.pass_targets(draw_view);
                 let depth_attachment = match &manager {
                     Some(manager) if manager.dimension == Dimension::Three => Some(wgpu::RenderPassDepthStencilAttachment {
                         view: &targets.depth.as_ref().expect("3D を描くサーフェスには深度がある").1,
@@ -781,7 +803,12 @@ impl GpuContext {
                 }
             }
 
-            self.renderer.post_process(&self.device, &self.queue, &mut encoder, targets, &acquired.view, format, &self.config.taa, history_valid);
+            self.renderer.post_process(&self.device, &self.queue, &mut encoder, targets, draw_view, format, &self.config.taa, history_valid);
+
+            if let Some(scaled) = surface.scaled_view() {
+                self.renderer.upscale(&self.device, &mut encoder, scaled, &acquired.view, format);
+            }
+
             surface.history_invalidated = false;
             presented.extend(acquired.surface_texture);
         }
@@ -933,6 +960,12 @@ impl GpuContext {
         &self.surface(surface).masks
     }
 
+    // テストで、描く解像度の小さい絵の大きさ（倍率が 1 なら None）
+    #[cfg(test)]
+    pub(crate) fn scaled_size(&self, surface: SurfaceId) -> Option<(u32, u32)> {
+        self.surface(surface).scaled_size()
+    }
+
     #[cfg(test)]
     pub(crate) fn read_pixels(&self, surface: SurfaceId) -> Vec<[u8; 4]> {
         self.surface(surface).read_pixels(&self.device, &self.queue)
@@ -940,6 +973,38 @@ impl GpuContext {
 
     pub(crate) fn config(&self) -> &LonasConfig {
         &self.config
+    }
+
+    // 使っている GPU の名前（ドライバーが名乗るもの。例：「NVIDIA GeForce RTX 4070」）（§8 使う GPU の選び方）
+    // 設定の画面に「今使っている物」を出す用途。名乗らない環境では空のこともある
+    pub fn adapter_name(&self) -> String {
+        self.adapter.get_info().name
+    }
+
+    // 実際に選ばれた API（§8）。LonasConfig::backend が Auto でも、選ばれた物を返す（Auto は返さない）
+    pub fn backend(&self) -> Backend {
+        from_wgpu_backend(self.adapter.get_info().backend)
+    }
+}
+
+// Lonas の PowerPreference を wgpu のものにする（§8 使う GPU の選び方）
+fn to_wgpu_power_preference(preference: PowerPreference) -> wgpu::PowerPreference {
+    match preference {
+        // wgpu の None：電力で並べ替えず、見つけた順の最初の物を使う
+        PowerPreference::Auto => wgpu::PowerPreference::None,
+        PowerPreference::LowPower => wgpu::PowerPreference::LowPower,
+        PowerPreference::HighPerformance => wgpu::PowerPreference::HighPerformance,
+    }
+}
+
+// 選ばれたアダプターの API。Lonas が頼めるのは Vulkan / DirectX 12 / Metal / OpenGL だけのため、ほかは来ない
+fn from_wgpu_backend(backend: wgpu::Backend) -> Backend {
+    match backend {
+        wgpu::Backend::Vulkan => Backend::Vulkan,
+        wgpu::Backend::Dx12 => Backend::DirectX12,
+        wgpu::Backend::Metal => Backend::Metal,
+        wgpu::Backend::Gl => Backend::OpenGl,
+        other => unreachable!("Lonas が頼まない API のアダプターです: {other:?}"),
     }
 }
 
@@ -1148,6 +1213,44 @@ mod tests {
         let mut config = sample_config();
         config.bindings.previous_instances.group = limits.max_bind_groups;
         assert!(matches!(check_limits(&config, &limits), Err(LonasError::LimitExceeded { .. })));
+    }
+
+    #[test]
+    fn power_preference_maps_to_wgpu() {
+        assert_eq!(to_wgpu_power_preference(PowerPreference::Auto), wgpu::PowerPreference::None);
+        assert_eq!(to_wgpu_power_preference(PowerPreference::LowPower), wgpu::PowerPreference::LowPower);
+        assert_eq!(to_wgpu_power_preference(PowerPreference::HighPerformance), wgpu::PowerPreference::HighPerformance);
+    }
+
+    // 選び方ごとに GpuContext を作れ、選ばれた GPU の名前と API を読める
+    #[test]
+    fn adapter_is_chosen_by_power_preference() {
+        for preference in [PowerPreference::Auto, PowerPreference::LowPower, PowerPreference::HighPerformance] {
+            let config = LonasConfig { power_preference: preference, ..sample_config() };
+            let Ok(gpu) = GpuContext::new_headless(config) else { return };
+            let info = gpu.adapter.get_info();
+
+            assert_eq!(gpu.adapter_name(), info.name);
+            assert_eq!(gpu.backend(), from_wgpu_backend(info.backend));
+            assert_ne!(gpu.backend(), Backend::Auto);
+        }
+    }
+
+    #[test]
+    fn render_scale_is_applied_on_begin_frame_and_checked() {
+        let Some(mut gpu) = headless() else { return };
+        let surface = gpu.add_offscreen(4, 4);
+
+        gpu.set_render_scale(surface, 0.5);
+        assert_eq!(gpu.render_scale(surface), 1.0, "反映は次の begin_frame");
+        gpu.begin_frame();
+        assert_eq!(gpu.render_scale(surface), 0.5);
+        // 面の大きさは倍率によらない
+        assert_eq!(gpu.surface_size(surface), Vector2f::new(4.0, 4.0));
+
+        for scale in [0.0, -0.5, 1.5, f32::NAN, f32::INFINITY] {
+            assert!(panic_message(|| gpu.set_render_scale(surface, scale)).contains("set_render_scale"), "{scale}");
+        }
     }
 
     #[test]
