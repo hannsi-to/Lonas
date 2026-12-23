@@ -2785,6 +2785,21 @@ gpu.release_surface_targets(surface); // 層を止めた時。次に描く時に
 - `DrawManager*` がサーフェスごとに持つ描画のバッファは、`gc_unused_frames` で捨てる（§11 同じ DrawManager* を複数のサーフェスに描く）。staging バッファは `release_staging_buffers`（§6 転送）
 - 画面の外の色の絵（§10 色の絵）の MSAA の絵は対象にしない。色の絵は描かないフレームも中身を残す約束で、`clear_color` が `None` で重ねる使い方では MSAA の絵が前の中身を持つ。手放したい時は `set_color_target_samples(target, 1)` で数を 1 にする
 
+### ウィンドウのないサーフェス（描いた絵を読む）
+
+（Aevon の「層の中身だけの絵」。ウィンドウに描く物とは別の組み合わせ（例：編集画面の印を除いた物だけ）を、同じ描き方でもう 1 度描いて、CPU で読む）
+
+- `GpuContext::add_offscreen(width, height) -> SurfaceId`：ウィンドウのないサーフェスを足す。大きさは物理ピクセル。0 と、GPU が作れる大きさ（`max_texture_dimension_2d`）を超える値は panic
+- 普通のサーフェスと同じに使える：`SurfaceDraw` の `surface` に渡して描く、`set_sample_count`（MSAA）、`resize`、`remove_surface`。**次の `begin_frame` から描ける**（ウィンドウのサーフェスと同じ）
+- 形式は `Rgba8UnormSrgb`。画面には出さない
+- `GpuContext::read_pixels(surface) -> Vec<[u8; 4]>`：最後に描いた絵を読む。左上から右へ、上から下へ。1 ピクセルは `[r, g, b, a]`
+  - 値は描き先の絵のまま：**光の量にアルファを掛けた色を sRGB にした値**（透明な窓と同じ）。掛けていない色が要る時は、呼ぶ側が光の量に直してから割る
+  - MSAA の時は、まとめた後の絵
+  - GPU の処理が終わるまで待つ。毎フレーム呼ぶ物ではない（絵を 1 枚取る時だけ）
+  - ウィンドウのサーフェスの id は panic（画面に出した絵は読めない）
+- マスクの描き先（§10）はサーフェスごとなので、ウィンドウのサーフェスのマスクは使えない（要る時は、このサーフェスにも `create_mask_target` で作る）
+- 色の絵（§10）とは別の物：色の絵は「その絵を選んだ物だけ」を描き、後のパスでテクスチャとして読む。こちらは「ウィンドウと同じ描き方で、別の描き先へ」
+
 ### 深度バッファ
 
 **決定：次のとおりとする。**

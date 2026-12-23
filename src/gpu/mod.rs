@@ -1045,9 +1045,16 @@ impl GpuContext {
         &self.renderer
     }
 
-    // ウィンドウのない描画先を足す。描いた画像を read_pixels で読み戻せる
-    #[cfg(test)]
-    pub(crate) fn add_offscreen(&mut self, width: u32, height: u32) -> SurfaceId {
+    // ウィンドウのない描画先を足す（§11 ウィンドウのない描き先）。描いた画像を read_pixels で読み戻せる
+    // ウィンドウのサーフェスと同じく SurfaceDraw で描き、remove_surface で消す。形式は Rgba8UnormSrgb、アンチエイリアスなしで始まる
+    // 次の begin_frame から描ける（フレームの途中で足した物は、そのフレームの end_frame には渡さない）
+    // 幅・高さが 0、またはアダプターの上限を超えると panic
+    pub fn add_offscreen(&mut self, width: u32, height: u32) -> SurfaceId {
+        let limit = self.device.limits().max_texture_dimension_2d;
+
+        assert!(width > 0 && height > 0, "ウィンドウのない描き先の大きさが 0 です（{width} x {height}）");
+        assert!(width <= limit && height <= limit, "ウィンドウのない描き先が大きすぎます（{width} x {height}。上限 {limit}）");
+
         SurfaceId(self.surfaces.insert(SurfaceState::new_offscreen(&self.device, width, height)))
     }
 
@@ -1074,8 +1081,12 @@ impl GpuContext {
         self.surface(surface).scaled_size()
     }
 
-    #[cfg(test)]
-    pub(crate) fn read_pixels(&self, surface: SurfaceId) -> Vec<[u8; 4]> {
+    // add_offscreen の描き先に描いた画像を読み戻す。左上から行の順、1 画素は RGBA（sRGB の値。アルファを掛けた色かどうかは描いた物による）
+    // 直前の end_frame までに描いた物が入る。GPU の処理が終わるまで待つので、毎フレーム呼ぶ物ではない（絵を撮る時だけ）
+    // ウィンドウのサーフェスを渡すと panic
+    pub fn read_pixels(&self, surface: SurfaceId) -> Vec<[u8; 4]> {
+        self.check_surface(surface);
+
         self.surface(surface).read_pixels(&self.device, &self.queue)
     }
 
