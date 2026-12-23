@@ -18,7 +18,7 @@ enum Target {
         needs_configure: bool,
     },
     // ウィンドウのない描画先。GPU を使うテストで、描いた画像を読み戻すのに使う
-    #[cfg(test)]
+    // ウィンドウのない描き先（GpuContext::add_offscreen）。描いた画像を read_pixels で読み戻せる
     Offscreen { texture: wgpu::Texture, format: wgpu::TextureFormat },
 }
 
@@ -100,7 +100,6 @@ impl SurfaceState {
         ))
     }
 
-    #[cfg(test)]
     pub(crate) fn new_offscreen(device: &wgpu::Device, width: u32, height: u32) -> Self {
         let format = wgpu::TextureFormat::Rgba8UnormSrgb;
         let mut state = Self::with_target(
@@ -137,7 +136,6 @@ impl SurfaceState {
     pub(crate) fn format(&self) -> wgpu::TextureFormat {
         match &self.target {
             Target::Window { config, .. } => config.format,
-            #[cfg(test)]
             Target::Offscreen { format, .. } => *format,
         }
     }
@@ -156,7 +154,6 @@ impl SurfaceState {
             Target::Window { supported_present_modes, pending_present_mode, .. } => {
                 *pending_present_mode = Some(resolve_present_mode(mode, supported_present_modes)?);
             }
-            #[cfg(test)]
             Target::Offscreen { .. } => {}
         }
 
@@ -217,7 +214,6 @@ impl SurfaceState {
                     self.current_size = size;
                 }
             }
-            #[cfg(test)]
             Target::Offscreen { texture, format } => {
                 if resized && size.0 > 0 && size.1 > 0 {
                     *texture = create_offscreen(device, size.0, size.1, *format);
@@ -260,7 +256,6 @@ impl SurfaceState {
 
                 Some(Acquired { view, surface_texture: Some(texture) })
             }
-            #[cfg(test)]
             Target::Offscreen { texture, .. } => {
                 Some(Acquired { view: texture.create_view(&wgpu::TextureViewDescriptor::default()), surface_texture: None })
             }
@@ -317,8 +312,7 @@ impl SurfaceState {
         (self.targets.as_mut().expect("prepare_targets を先に呼ぶこと"), view)
     }
 
-    // テストで、描いた画像を RGBA の行の並びとして読み戻す
-    #[cfg(test)]
+    // 描いた画像を RGBA の行の並びとして読み戻す（ウィンドウのない描き先だけ。GPU の処理が終わるまで待つ）
     pub(crate) fn read_pixels(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> Vec<[u8; 4]> {
         let Target::Offscreen { texture, .. } = &self.target else { panic!("ウィンドウのサーフェスは読み戻せません") };
         let (width, height) = (texture.width(), texture.height());
@@ -383,7 +377,6 @@ pub(crate) fn scale_size(size: (u32, u32), scale: f32) -> (u32, u32) {
     (scale_side(size.0), scale_side(size.1))
 }
 
-#[cfg(test)]
 fn create_offscreen(device: &wgpu::Device, width: u32, height: u32, format: wgpu::TextureFormat) -> wgpu::Texture {
     device.create_texture(&wgpu::TextureDescriptor {
         label: Some("Lonas offscreen"),
