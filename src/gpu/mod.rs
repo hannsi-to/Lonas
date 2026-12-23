@@ -299,7 +299,36 @@ impl GpuContext {
             "create_color_target の大きさは 1〜{max} にしてください（{width} × {height}）",
         );
 
-        ColorTargetId(self.color_targets.insert(ColorTargetEntry::new(&self.device, width, height)))
+        ColorTargetId(self.color_targets.insert(ColorTargetEntry::new(&self.device, width, height, 1)))
+    }
+
+    // create_color_target と同じ。MSAA の数を指定して作る（§10 色の絵のアンチエイリアス）。1 ならアンチエイリアスなし
+    // 描く所は MSAA の絵で、描くパスの終わりにいつも読む所の絵へまとめる。読む・写す（backdrop）・bind_texture は、まとめた方を使う
+    // 使えない数は UnsupportedSampleCount（サーフェスの set_anti_aliasing と同じ）
+    pub fn create_color_target_with_samples(&mut self, width: u32, height: u32, samples: u32) -> Result<ColorTargetId, LonasError> {
+        self.check_color_target_samples(samples)?;
+        let id = self.create_color_target(width, height);
+        self.color_targets.get_mut(id.0).expect("いま作った").set_samples(&self.device, samples);
+
+        Ok(id)
+    }
+
+    // MSAA の数を替える。同じ数なら何もしない。替えると MSAA の絵を作り直すので、描く所の前の中身は残らない
+    // （clear_color が None でも、次に描く時は透明な黒から。読む所の絵は、次に描くまで前の中身のまま）
+    // 別の GpuContext の・削除済みの ID は panic。使えない数は UnsupportedSampleCount で、数は替えない
+    pub fn set_color_target_samples(&mut self, target: ColorTargetId, samples: u32) -> Result<(), LonasError> {
+        assert!(self.color_targets.owns(target.0), "別の GpuContext の ColorTargetId です");
+        assert!(self.color_targets.get(target.0).is_some(), "削除済みの ColorTargetId です");
+        self.check_color_target_samples(samples)?;
+        self.color_targets.get_mut(target.0).expect("上で確かめた").set_samples(&self.device, samples);
+
+        Ok(())
+    }
+
+    // MSAA の数（1 ならアンチエイリアスなし）。別の GpuContext の・削除済みの ID は panic
+    pub fn color_target_samples(&self, target: ColorTargetId) -> u32 {
+        assert!(self.color_targets.owns(target.0), "別の GpuContext の ColorTargetId です");
+        self.color_targets.get(target.0).expect("削除済みの ColorTargetId です").samples
     }
 
     // 以降、その ColorTargetId を end_frame_with_color_targets に渡すと panic。bind_texture で読んでいる物は透明な黒を読む（警告する）
@@ -538,9 +567,10 @@ impl GpuContext {
         let prepared_colors: Vec<Vec<_>> = color_targets
             .iter()
             .map(|draw| {
-                let (width, height) = self.color_targets.get(draw.target.0).expect("end_frame の最初に確かめた").size;
+                let entry = self.color_targets.get(draw.target.0).expect("end_frame の最初に確かめた");
+                let (width, height) = entry.size;
                 let viewport = Vector2f::new(width as f32, height as f32);
-                let target = TargetFormat { color: color_target::COLOR_TARGET_FORMAT, sample_count: 1, motion: None, mask: false };
+                let target = TargetFormat { color: color_target::COLOR_TARGET_FORMAT, sample_count: entry.samples, motion: None, mask: false };
 
                 draw.views
                     .iter()
@@ -655,13 +685,16 @@ impl GpuContext {
                 Some(color) => wgpu::LoadOp::Clear(to_wgpu_color(color)),
                 None => wgpu::LoadOp::Load,
             };
-            fn begin<'e>(encoder: &'e mut wgpu::CommandEncoder, view: &wgpu::TextureView, load: wgpu::LoadOp<wgpu::Color>) -> wgpu::RenderPass<'e> {
+            // MSAA の色の絵は、パスごとに読む所の絵へまとめる（写す・読むのは、まとめた方。§10 色の絵のアンチエイリアス）
+            fn begin<'e>(encoder: &'e mut wgpu::CommandEncoder, entry: &ColorTargetEntry, load: wgpu::LoadOp<wgpu::Color>) -> wgpu::RenderPass<'e> {
+                let (view, resolve_target) = entry.attachment();
+
                 encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("Lonas color target"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                         view,
                         depth_slice: None,
-                        resolve_target: None,
+                        resolve_target,
                         ops: wgpu::Operations { load, store: wgpu::StoreOp::Store },
                     })],
                     depth_stencil_attachment: None,
@@ -679,14 +712,14 @@ impl GpuContext {
                 for (copy_before, batches) in render::Renderer::segments(prepared) {
                     if copy_before {
                         if matches!(load, wgpu::LoadOp::Clear(_)) {
-                            drop(begin(&mut encoder, &entry.view, load));
+                            drop(begin(&mut encoder, entry, load));
                             load = wgpu::LoadOp::Load;
                         }
 
                         entry.copy_to_backdrop(&mut encoder);
                     }
 
-                    let mut pass = begin(&mut encoder, &entry.view, load);
+                    let mut pass = begin(&mut encoder, entry, load);
                     load = wgpu::LoadOp::Load;
                     self.renderer.draw_batches(&mut pass, &self.heap, manager, prepared, batches);
                 }
@@ -694,7 +727,7 @@ impl GpuContext {
 
             // 描く物がなくても消す
             if matches!(load, wgpu::LoadOp::Clear(_)) {
-                drop(begin(&mut encoder, &entry.view, load));
+                drop(begin(&mut encoder, entry, load));
             }
         }
 
@@ -867,6 +900,24 @@ impl GpuContext {
     #[cfg(test)]
     pub(crate) fn simulate_device_lost(&self, message: &str) {
         record_device_lost(&self.device_lost, wgpu::DeviceLostReason::Unknown, message.to_string());
+    }
+
+    // 色の絵の MSAA の数を使えるか。1 はいつも使える
+    fn check_color_target_samples(&self, samples: u32) -> Result<(), LonasError> {
+        if samples == 1 {
+            return Ok(());
+        }
+        let adapter_specific = self.device.features().contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES);
+        let flags = self.adapter.get_texture_format_features(color_target::COLOR_TARGET_FORMAT).flags;
+        let usable = |count: u32| (adapter_specific || !features::sample_count_needs_optional(count)) && flags.sample_count_supported(count);
+
+        if usable(samples) {
+            Ok(())
+        } else {
+            let supported = flags.supported_sample_counts().into_iter().filter(|&count| usable(count)).collect();
+
+            Err(LonasError::UnsupportedSampleCount { requested: samples, supported })
+        }
     }
 
     fn check_anti_aliasing(&self, anti_aliasing: AntiAliasing) -> Result<(), LonasError> {
