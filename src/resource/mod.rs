@@ -32,6 +32,13 @@ pub struct ShaderId(SlotId);
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct TextureId(SlotId);
 
+// register_*_with に渡す、テクスチャごとの選び方（§11 ミップマップを作らないテクスチャ）。既定値を設けない（§3）
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct TextureOptions {
+    /// ミップマップを作る。`false` は、動画のように毎フレーム中身を替え、ほぼ元の大きさで描く絵のためのもの
+    pub mipmaps: bool,
+}
+
 #[cfg(feature = "text")]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct FontId(SlotId);
@@ -197,6 +204,23 @@ impl ResourceManager {
     // 収まらない・満ちている時は register_texture と同じく Err
     pub fn register_external_texture(&mut self, frame: ExternalFrame) -> Result<TextureId, LonasError> {
         self.insert_texture(TextureData::from_external(frame))
+    }
+
+    // register_texture_rgba に、テクスチャごとの選び方を付けたもの（§11 ミップマップを作らないテクスチャ）
+    // mipmaps が false なら、大きさによらず 1 枚ずつ置き、ミップマップを作らない（中身を替えた時も作り直さない）
+    // TextureAtlasConfig::separate が None の時・1 枚ずつ置ける大きさを超える時は、選び方によらず register_texture_rgba と同じ
+    pub fn register_texture_rgba_with(&mut self, width: u32, height: u32, bytes: &[u8], options: TextureOptions) -> Result<TextureId, LonasError> {
+        self.insert_texture_with(TextureData::from_rgba(width, height, bytes.to_vec()), options)
+    }
+
+    // register_texture_bgra に、テクスチャごとの選び方を付けたもの。扱いは register_texture_rgba_with と同じ
+    pub fn register_texture_bgra_with(&mut self, width: u32, height: u32, bytes: &[u8], options: TextureOptions) -> Result<TextureId, LonasError> {
+        self.insert_texture_with(TextureData::from_bgra(width, height, bytes.to_vec()), options)
+    }
+
+    // register_external_texture に、テクスチャごとの選び方を付けたもの。扱いは register_texture_rgba_with と同じ
+    pub fn register_external_texture_with(&mut self, frame: ExternalFrame, options: TextureOptions) -> Result<TextureId, LonasError> {
+        self.insert_texture_with(TextureData::from_external(frame), options)
     }
 
     // 同じ大きさのまま中身だけを替える（RGBA 各 8 ビット、sRGB の値）。アトラス上の場所・TextureId は変わらない
@@ -542,13 +566,30 @@ impl ResourceManager {
     }
 
     fn insert_texture(&mut self, data: TextureData) -> Result<TextureId, LonasError> {
+        self.insert_texture_with(data, TextureOptions { mipmaps: true })
+    }
+
+    fn insert_texture_with(&mut self, data: TextureData, options: TextureOptions) -> Result<TextureId, LonasError> {
         let (width, height) = (data.width, data.height);
-        let placement = self.place_texture(width, height)?;
+        let placement = match self.place_without_mipmaps(width, height, options) {
+            Some(placement) => placement,
+            None => self.place_texture(width, height)?,
+        };
         let id = TextureId(self.textures.insert(TextureEntry { pending: Some(data), width, height, placement }));
 
         self.changes.push(ResourceChange::TextureAdded(id));
 
         Ok(id)
+    }
+
+    // ミップマップを作らないテクスチャの場所。大きさによらず 1 枚ずつ置く（アトラスのレイヤーは、段数を絵ごとに変えられない）
+    // 1 枚ずつ置けない時（separate が None・大きすぎる）は None で、いつもの置き方（ミップマップあり）に任せる
+    fn place_without_mipmaps(&self, width: u32, height: u32, options: TextureOptions) -> Option<Placement> {
+        let separate = self.texture_atlas.separate.filter(|_| !options.mipmaps)?;
+        // 余白を足す前に比べ、桁あふれを防ぐ
+        let placement = (width <= separate.max_size && height <= separate.max_size).then(|| self.atlas_packer.separate(width, height))?;
+
+        (placement.outer_width <= separate.max_size && placement.outer_height <= separate.max_size).then_some(Placement { mipmaps: false, ..placement })
     }
 
     // アトラス上の場所を決める。入らなければ max_layers までレイヤーを足して探す（GPU のレイヤーは end_frame で足す）
@@ -686,6 +727,31 @@ mod tests {
 
     fn pixels(width: u32, height: u32) -> Vec<u8> {
         vec![255; (width * height * 4) as usize]
+    }
+
+    // ミップマップを作らないテクスチャは、小さくても 1 枚ずつ置く。置けない時は、いつもの置き方（ミップマップあり）
+    #[test]
+    fn textures_without_mipmaps_are_placed_separately() {
+        let without = TextureOptions { mipmaps: false };
+        let mut config = ResourceConfig::for_tests();
+        config.texture_atlas.size = 64;
+        config.texture_atlas.separate = Some(crate::config::SeparateTextureConfig { min_pixels: 400, max_size: 200 });
+        let mut resources = ResourceManager::new(config.clone());
+        let mut place = |width, height, options| {
+            resources.register_texture_rgba_with(width, height, &pixels(width, height), options).map(|id| resources.texture_placement(id)).map(|at| (at.separate, at.mipmaps))
+        };
+
+        assert_eq!(place(10, 10, without).unwrap(), (true, false));
+        assert_eq!(place(10, 10, TextureOptions { mipmaps: true }).unwrap(), (false, true));
+        assert_eq!(place(60, 60, TextureOptions { mipmaps: true }).unwrap(), (true, true));
+        // 1 枚ずつ置ける大きさを超える：選び方によらず、いつもと同じ Err
+        assert!(matches!(place(1, 5000, without), Err(LonasError::TextureTooLarge { max: 200, .. })));
+
+        // separate が無い設定では、アトラスに詰めてミップマップを作る
+        config.texture_atlas.separate = None;
+        let mut resources = ResourceManager::new(config);
+        let id = resources.register_texture_bgra_with(10, 10, &pixels(10, 10), without).unwrap();
+        assert_eq!((resources.texture_placement(id).separate, resources.texture_placement(id).mipmaps), (false, true));
     }
 
     // 1 枚ずつ置くテクスチャは、アトラスのレイヤーを使わない。max_size を超えたら Err

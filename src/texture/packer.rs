@@ -6,6 +6,8 @@
 pub(crate) struct Placement {
     // アトラスに詰めず、そのテクスチャだけの画像に置く（§11 1 枚ずつ置くテクスチャ）。layer・outer_x・outer_y は 0
     pub separate: bool,
+    // ミップマップを作る。false は 1 枚ずつ置くテクスチャだけ（§11 ミップマップを作らないテクスチャ）
+    pub mipmaps: bool,
     pub layer: u32,
     pub outer_x: u32,
     pub outer_y: u32,
@@ -90,6 +92,7 @@ impl ShelfPacker {
             if let Some((x, y)) = layer.allocate(outer_width, outer_height) {
                 return Some(Placement {
                     separate: false,
+                    mipmaps: true,
                     layer: index as u32,
                     outer_x: x,
                     outer_y: y,
@@ -110,6 +113,7 @@ impl ShelfPacker {
     pub(crate) fn separate(&self, width: u32, height: u32) -> Placement {
         Placement {
             separate: true,
+            mipmaps: true,
             layer: 0,
             outer_x: 0,
             outer_y: 0,

@@ -2068,6 +2068,27 @@ let color = textureSample(atlas, atlas_sampler, uv, t.layer);
 - 解除したら、その画像はすぐに手放す（アトラスのレイヤーは増えたら減らない）
 - 却下案：詰め方を変える・レイヤーを増やす倍率を下げる（4K の絵は、どう詰めても 4096 のレイヤーに 1 枚しか入らない）
 
+#### ミップマップを作らないテクスチャ
+
+**決定：`register_texture_rgba_with`・`register_texture_bgra_with`・`register_external_texture_with` に `TextureOptions { mipmaps: false }` を渡すと、そのテクスチャだけミップマップを作らない。**（Aevon の最適化の案 その 4 の G2。動画の絵は 1 秒に 60 枚替わり、そのたびに下の 3 段を 1 段ずつ別のパスで作り直していた。wgpu はパスごとに GPU への命令の束を 2 個出すので、動画 1 枚につき束が 6 個増えていた）
+
+```rust
+let options = TextureOptions { mipmaps: false };
+let texture_id: TextureId = resource_manager.register_texture_bgra_with(width, height, &bgra_bytes, options)?;
+```
+
+- **そのテクスチャは、大きさによらず 1 枚ずつ置く**（§11 1 枚ずつ置くテクスチャ）。画像は 1 段だけで作る。アトラスのレイヤーは、段数を絵ごとに変えられないため
+- 中身を替えた時（`update_texture_*`・`update_external_texture`）も、ミップマップを作り直さない。BGRA・外の絵の写し（1 パス）は、これまで通り
+- 使う側は変わらない。`TextureId`・`texture()`・`bind_texture` はそのまま使え、シェーダーも書き直さない。サンプラーはアトラスと同じ（1 段しか無い画像なので、いつも元の段を読む）
+- **見た目：元の大きさより小さく描くと、ミップマップがある時より粗く（ちらついて）見える事がある。**元の大きさ以上で描く時は、画素は変わらない。毎フレーム中身を替え、ほぼ元の大きさで描く絵（動画）のための口
+- メモリは、ミップマップの分（約 3 分の 1）だけ少ない
+- **1 枚ずつ置けない時は、選び方によらず、いつもの置き方（ミップマップあり）になる：**`TextureAtlasConfig::separate` が `None` の時。1 枚ずつ置ける大きさ（`max_size`）を超える時は、いつもと同じ `Err(TextureTooLarge)`
+- `mipmaps: true` は、`register_texture_*`・`register_external_texture` と同じ
+- `TextureOptions` に既定値は設けない（§3）
+- 却下案：登録した後で切り替える口（`set_texture_mipmaps`）。画像を作り直すか、画像の見え方（ビュー）を差し替える事になり、それを結んだ束の作り直しが要る。登録の時に決めれば、どちらも要らない
+- 却下案：`TextureAtlasConfig::mip_level_count` を 1 にする。全部のテクスチャのミップマップが無くなる
+- 却下案：3 段を 1 回のパスで作る。パスは 3 回から 1 回になるが、0 にはならず、シェーダーの書き直しが要る
+
 #### TextureAtlasConfig
 
 ```rust

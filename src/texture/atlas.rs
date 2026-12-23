@@ -138,7 +138,7 @@ impl Atlas {
         assert_eq!((placement.width, placement.height), (data.width, data.height), "テクスチャの中身の大きさが配置と違います");
 
         if placement.separate {
-            let texture = create_texture(uploads.device, (placement.outer_width, placement.outer_height), 1, self.mip_level_count);
+            let texture = create_texture(uploads.device, (placement.outer_width, placement.outer_height), 1, self.levels(&placement));
             let (array, single) = (array_view(&texture), layer_view(&texture, 0));
             self.separate.insert(slot, SeparateTexture { texture, array, single });
         } else if placement.layer >= self.layers {
@@ -206,9 +206,14 @@ impl Atlas {
             }
         }
 
-        for level in 1..self.mip_level_count {
+        for level in 1..self.levels(placement) {
             self.mipmap.generate(device, encoder, &target, placement, level);
         }
+    }
+
+    // そのテクスチャの画像の段数。ミップマップを作らないテクスチャ（1 枚ずつ置くものだけ）は 1 段（§11 ミップマップを作らないテクスチャ）
+    fn levels(&self, placement: &Placement) -> u32 {
+        if placement.separate && !placement.mipmaps { 1 } else { self.mip_level_count }
     }
 
     // BGRA を転送する Bgra8Unorm のテクスチャ。同じ大きさの前のものがあれば使い回す
@@ -278,6 +283,12 @@ impl Atlas {
     }
 
     // 1 枚ずつ置いたテクスチャの、シェーダーのアトラスの場所に置く画像。アトラスに詰めたものは None
+    // テスト用：1 枚ずつ置いたテクスチャの画像の段数
+    #[cfg(test)]
+    pub(crate) fn separate_levels(&self, slot: u32) -> Option<u32> {
+        self.separate.get(&slot).map(|separate| separate.texture.mip_level_count())
+    }
+
     pub(crate) fn separate_view(&self, slot: u32) -> Option<&wgpu::TextureView> {
         self.separate.get(&slot).map(|separate| &separate.array)
     }
