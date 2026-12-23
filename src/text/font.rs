@@ -45,9 +45,12 @@ pub(crate) struct FontMetrics {
 // TextFormat::Obfuscated の候補の字（gueiz と同じ）
 const OBFUSCATION_POOL: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789#$%&@?!";
 
+// フォントのバイト列。分け合うため Arc で持つ。中身は Vec<u8> でも &'static [u8]（include_bytes! の値）でもよい（§13 フォントの登録）
+pub(crate) type FontBytes = Arc<dyn AsRef<[u8]> + Send + Sync>;
+
 pub(crate) struct FontData {
     // skrifa で輪郭を取り出すために、元のバイト列も持つ（HarfRust の Font と共有する）
-    pub bytes: Arc<Vec<u8>>,
+    bytes: FontBytes,
     pub font: Font,
     pub units_per_em: f32,
     pub metrics: FontMetrics,
@@ -59,9 +62,9 @@ pub(crate) struct FontData {
 
 impl FontData {
     // 読めない、または 1 em の大きさが 0 なら None。コレクションは先頭のフォントだけを使う
-    pub(crate) fn new(bytes: Vec<u8>) -> Option<Self> {
-        let bytes = Arc::new(bytes);
-        let font = Font::new(Arc::clone(&bytes) as Arc<dyn AsRef<[u8]> + Send + Sync>, 0)?;
+    // バイト列は写さず、渡された Arc をそのまま持つ
+    pub(crate) fn new(bytes: FontBytes) -> Option<Self> {
+        let font = Font::new(Arc::clone(&bytes), 0)?;
         let units_per_em = font.units_per_em();
 
         if units_per_em == 0 {
@@ -73,7 +76,7 @@ impl FontData {
         let obfuscation_glyphs =
             OBFUSCATION_POOL.chars().filter_map(|character| charmap.map_unicode(character)).map(|glyph| glyph.to_u32()).collect();
 
-        let has_vmtx = FontRef::from_index(bytes.as_slice(), 0).is_ok_and(|font| font.table_data(Tag::new(b"vmtx")).is_some());
+        let has_vmtx = FontRef::from_index((*bytes).as_ref(), 0).is_ok_and(|font| font.table_data(Tag::new(b"vmtx")).is_some());
 
         Some(Self { bytes, font, units_per_em: units_per_em as f32, metrics, obfuscation_glyphs, has_vmtx })
     }
@@ -95,6 +98,11 @@ impl FontData {
             obfuscation_glyphs: self.obfuscation_glyphs.clone(),
             has_vmtx: self.has_vmtx,
         }
+    }
+
+    // フォントのバイト列
+    pub(crate) fn bytes(&self) -> &[u8] {
+        (*self.bytes).as_ref()
     }
 
     // 可変フォントの軸。可変でなければ空

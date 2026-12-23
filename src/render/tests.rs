@@ -2092,3 +2092,177 @@ fn render_scale_without_clear_keeps_previous_frame() {
     assert_color(pixel(&pixels, 8, 8), [255, 0, 0], "前のフレームの赤");
     assert_color(pixel(&pixels, 48, 48), [0, 0, 0], "前のフレームの黒");
 }
+
+// ---- 無駄を減らす：まとめ（resolve）の回数・テクスチャの反映の submit・描くための絵を手放す ----
+
+// MSAA のサーフェスに DrawView を並べても、まとめるのは最後のパスだけ。どの DrawView の物も、渡した順に重なって出る
+#[test]
+fn msaa_surface_with_several_views_shows_all_of_them() {
+    let Some(mut scene) = scene(SHADER_2D) else { return };
+    let mut managers = [manager_2d(&mut scene), manager_2d(&mut scene), manager_2d(&mut scene)];
+    let colors = [Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 1.0, 0.0), Color::rgb(0.0, 0.0, 1.0)];
+    // 16 画素ずつ右にずらした 32 画素の正方形。後の DrawView が前の上に重なる
+    let mut objects: Vec<Object2D> = colors.iter().enumerate().map(|(index, &color)| square_object_2d(&scene, color, Vector2f::new(index as f32 * 16.0, 0.0))).collect();
+    let mut draw = |scene: &mut Scene| {
+        scene.gpu.begin_frame();
+        for (object, manager) in objects.iter_mut().zip(managers.iter_mut()) {
+            object.begin();
+            square_2d(object, 32.0);
+            object.end(manager);
+        }
+        let views: Vec<DrawView> = managers.iter().map(DrawView::new).collect();
+        let [a, b, c] = &mut managers;
+        scene
+            .gpu
+            .end_frame(&mut scene.resources, &[SurfaceDraw { surface: scene.surface, clear_color: Some(Color::BLACK), views: &views, masks: &[] }], &mut [a, b, c])
+            .unwrap();
+        scene.gpu.read_pixels(scene.surface)
+    };
+
+    let plain = draw(&mut scene);
+    scene.gpu.set_anti_aliasing(scene.surface, AntiAliasing::Msaa { sample_count: 4 }).unwrap();
+    let smooth = draw(&mut scene);
+
+    assert_color(pixel(&smooth, 8, 8), [255, 0, 0], "1 つ目の DrawView");
+    assert_color(pixel(&smooth, 24, 8), [0, 255, 0], "2 つ目の DrawView（1 つ目の上）");
+    assert_color(pixel(&smooth, 40, 8), [0, 0, 255], "3 つ目の DrawView（2 つ目の上）");
+    assert_color(pixel(&smooth, 60, 60), [0, 0, 0], "消した色");
+    // 画素の境目に沿った正方形のため、MSAA でもアンチエイリアスなしと同じ絵になる
+    assert!(smooth == plain, "MSAA でまとめた絵が、アンチエイリアスなしと違います");
+}
+
+// MSAA のマスクに DrawView を並べても、どの DrawView の形もマスクに入る（まとめるのはレイヤーの最後のパスだけ）
+#[test]
+fn msaa_mask_with_several_views_keeps_all_shapes() {
+    let mut config = test_config();
+    config.initial_anti_aliasing = crate::config::AntiAliasing::Msaa { sample_count: 4 };
+    let clip = crate::wgsl::clip(&config.bindings);
+    let Ok(mut gpu) = GpuContext::new_headless(config) else { return };
+    let surface = gpu.add_offscreen(SIZE, SIZE);
+    let mut resources = ResourceManager::new(resource_config());
+    let shader = resources.register_shader(&format!("{STRUCTS}{clip}{SHADER_CLIP}")).unwrap();
+    let mut scene = Scene { gpu, surface, resources, shader };
+    let mut manager = manager_2d(&mut scene);
+    let mut mask_managers = [manager_2d(&mut scene), manager_2d(&mut scene)];
+    let mask = scene.gpu.create_mask_target(scene.surface);
+    let mut shapes = [square_object_2d(&scene, Color::WHITE, Vector2f::ZERO), square_object_2d(&scene, Color::WHITE, Vector2f::new(48.0, 0.0))];
+    let mut object = clipped_object(&scene, Color::WHITE);
+    object.mask(Some((mask, false)));
+
+    scene.gpu.begin_frame();
+    for (shape, mask_manager) in shapes.iter_mut().zip(mask_managers.iter_mut()) {
+        shape.begin();
+        square_2d(shape, 16.0);
+        shape.end(mask_manager);
+    }
+    object.begin();
+    square_2d(&mut object, 64.0);
+    object.end(&mut manager);
+    let mask_views = [DrawView::new(&mask_managers[0]), DrawView::new(&mask_managers[1])];
+    let [first, second] = &mut mask_managers;
+    scene
+        .gpu
+        .end_frame(
+            &mut scene.resources,
+            &[SurfaceDraw {
+                surface: scene.surface,
+                clear_color: Some(Color::BLACK),
+                views: &[DrawView::new(&manager)],
+                masks: &[MaskDraw { target: mask, views: &mask_views }],
+            }],
+            &mut [&mut manager, first, second],
+        )
+        .unwrap();
+    let pixels = scene.gpu.read_pixels(scene.surface);
+
+    assert_color(pixel(&pixels, 8, 8), [255, 255, 255], "1 つ目の DrawView の形の中");
+    assert_color(pixel(&pixels, 56, 8), [255, 255, 255], "2 つ目の DrawView の形の中");
+    assert_color(pixel(&pixels, 32, 8), [0, 0, 0], "形の外");
+}
+
+// 同じフレームに、中身の差し替え → レイヤーを増やす登録 → 前からあるレイヤーへの登録 が続いても、どの中身も残る
+// （命令をフレームの encoder にまとめても、レイヤーを増やすコピーの前後の順が守られる。§11 ミップマップ）
+#[test]
+fn texture_changes_in_one_frame_survive_layer_growth() {
+    let mut config = test_config();
+    config.texture_atlas.size = 64;
+    config.texture_atlas.padding = 0;
+    config.texture_atlas.mip_level_count = 2;
+    config.texture_atlas.initial_layers = 1;
+    config.texture_atlas.max_layers = 4;
+    let Some(mut scene) = scene_with(SHADER_TEXTURED, config) else { return };
+    let mut manager = manager_uv(&mut scene);
+    let reversed: Vec<u8> = QUADRANTS.chunks(4).rev().flatten().copied().collect();
+    let first = scene.resources.register_texture_rgba(2, 2, &QUADRANTS).unwrap();
+    let mut sprite = textured_square(&scene, Vector2f::ZERO);
+    let mut late_sprite = textured_square(&scene, Vector2f::new(32.0, 32.0));
+    sprite.texture(first);
+    draw_textured(&mut scene, &mut manager, &mut [&mut sprite]);
+    assert_eq!(scene.gpu.renderer().atlas().layer_count(), 1);
+
+    // 古い絵へ書く → 48×48 の 2 枚目でレイヤーが増える（古い絵から新しい絵へコピー）→ 新しい絵の、前からあるレイヤーへ書く
+    scene.resources.update_texture_rgba(first, &reversed).unwrap();
+    let big = vec![255; 48 * 48 * 4];
+    for _ in 0..2 {
+        scene.resources.register_texture_rgba(48, 48, &big).unwrap();
+    }
+    let late = scene.resources.register_texture_rgba(2, 2, &QUADRANTS).unwrap();
+    late_sprite.texture(late);
+    let pixels = draw_textured(&mut scene, &mut manager, &mut [&mut sprite, &mut late_sprite]);
+
+    assert!(scene.gpu.renderer().atlas().layer_count() >= 2);
+    assert_eq!(scene.gpu.renderer().atlas().placement(late.slot()).unwrap().layer, 0, "後から登録した絵が、前からあるレイヤーに入っていません");
+    // コピーの前に書いた中身（差し替え）が、新しい絵に写っている
+    assert_color(pixel(&pixels, 8, 8), [255, 255, 255], "差し替えた絵の左上");
+    assert_color(pixel(&pixels, 24, 24), [255, 0, 0], "差し替えた絵の右下");
+    // コピーの後に書いた中身が、コピーで上書きされていない
+    assert_color(pixel(&pixels, 40, 40), [255, 0, 0], "後から登録した絵の左上");
+    assert_color(pixel(&pixels, 56, 56), [255, 255, 255], "後から登録した絵の右下");
+}
+
+// release_surface_targets：描くための絵を手放し、次に描く時に作り直す。毎フレーム消すサーフェスでは、描かれる物は変わらない
+#[test]
+fn released_surface_targets_are_recreated_on_the_next_draw() {
+    let Some((mut scene, mut manager, mut object)) = edge_scene() else { return };
+    let mask = scene.gpu.create_mask_target(scene.surface);
+    let draw = |scene: &mut Scene, manager: &mut DrawManager2D, object: &mut Object2D| {
+        partial_pixels(scene, manager, object);
+        scene.gpu.read_pixels(scene.surface)
+    };
+
+    // 持っていない時に呼んでも何もしない
+    scene.gpu.release_surface_targets(scene.surface);
+    assert!(!scene.gpu.has_surface_targets(scene.surface));
+
+    for (mode, scale) in [(AntiAliasing::None, 1.0), (AntiAliasing::Msaa { sample_count: 4 }, 1.0), (AntiAliasing::Fxaa, 1.0), (AntiAliasing::Msaa { sample_count: 4 }, 0.5)] {
+        scene.gpu.set_anti_aliasing(scene.surface, mode).unwrap();
+        scene.gpu.set_render_scale(scene.surface, scale);
+        let before = draw(&mut scene, &mut manager, &mut object);
+        assert!(scene.gpu.has_surface_targets(scene.surface));
+
+        // フレームの外で手放す
+        scene.gpu.release_surface_targets(scene.surface);
+        scene.gpu.release_surface_targets(scene.surface);
+        assert!(!scene.gpu.has_surface_targets(scene.surface), "{mode:?}");
+        assert!(draw(&mut scene, &mut manager, &mut object) == before, "{mode:?}：手放した後に描いた絵が違います");
+        assert!(scene.gpu.has_surface_targets(scene.surface));
+
+        // begin_frame の後で手放しても、その end_frame が作り直す
+        scene.gpu.begin_frame();
+        scene.gpu.release_surface_targets(scene.surface);
+        scene.gpu.end_frame(&mut scene.resources, &[SurfaceDraw { surface: scene.surface, clear_color: Some(Color::BLACK), views: &[], masks: &[] }], &mut []).unwrap();
+        assert!(scene.gpu.has_surface_targets(scene.surface));
+        assert!(draw(&mut scene, &mut manager, &mut object) == before, "{mode:?}：フレームの中で手放した後に描いた絵が違います");
+    }
+
+    // 設定は変わらない。マスクも使える
+    assert_eq!(scene.gpu.render_scale(scene.surface), 0.5);
+    assert!(scene.gpu.is_mask_target_valid(mask));
+
+    // TAA は履歴なしから始まるだけで、止まらない
+    scene.gpu.set_anti_aliasing(scene.surface, AntiAliasing::Taa).unwrap();
+    draw(&mut scene, &mut manager, &mut object);
+    scene.gpu.release_surface_targets(scene.surface);
+    draw(&mut scene, &mut manager, &mut object);
+    assert!(scene.gpu.has_surface_targets(scene.surface));
+}

@@ -1,5 +1,6 @@
 // GPU 上のテクスチャアトラス（§11 TextureAtlas）
 // 配置は登録の時に ResourceManager が決める（満ちたら Err にするため）。画像の転送・ミップマップ・レイヤーの追加・texture_rects の表はここで行う
+// GPU の命令（ミップマップ・BGRA と外の絵の写し）は、そのフレームの encoder にまとめて記録する（Uploads、§11 ミップマップ）
 
 use std::collections::HashMap;
 
@@ -32,6 +33,24 @@ struct SeparateTexture {
     array: wgpu::TextureView,
     // bind_texture 用の画像（texture_2d）
     single: wgpu::TextureView,
+}
+
+// テクスチャの反映で GPU に送る命令の記録先（§11 ミップマップ）。end_frame ではそのフレームの encoder を使い、submit を増やさない
+// queue.write_texture で書いた画素は、次の submit の命令より先に GPU に届く。そのため、書く → 命令（ミップマップ・写し）の順は 1 つの encoder でも守られる
+// 逆の順（命令 → 書く）が要るのはレイヤーを増やす時（古い絵からのコピー → 新しい絵へ書く）だけで、その時は flush で先に送る
+pub(crate) struct Uploads<'a> {
+    pub device: &'a wgpu::Device,
+    pub queue: &'a wgpu::Queue,
+    pub encoder: &'a mut wgpu::CommandEncoder,
+}
+
+impl Uploads<'_> {
+    // ここまでに記録した命令を送り、新しい encoder に替える
+    fn flush(&mut self) {
+        let encoder = std::mem::replace(self.encoder, self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("Lonas frame") }));
+
+        self.queue.submit([encoder.finish()]);
+    }
 }
 
 pub(crate) struct Atlas {
@@ -94,7 +113,9 @@ impl Atlas {
         };
 
         // 番号 0 はテクスチャ未指定のピンク紫の 1 画素
-        result.add(device, queue, 0, missing, TextureData::from_rgba(1, 1, MISSING.to_vec()));
+        let mut encoder = device.create_command_encoder(&Default::default());
+        result.add(&mut Uploads { device, queue, encoder: &mut encoder }, 0, missing, TextureData::from_rgba(1, 1, MISSING.to_vec()));
+        queue.submit([encoder.finish()]);
 
         result
     }
@@ -112,35 +133,36 @@ impl Atlas {
     }
 
     // 登録の時に決めた場所へ、余白を付けて転送し、ミップマップを作る（end_frame の「2. リソースの反映」）
-    // 場所のレイヤーがまだなければ増やす。ミップマップは自分の encoder ですぐに送る。同じフレームの後の登録でレイヤーを増やしても、作り終えた内容をコピーできるように
-    pub(crate) fn add(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, slot: u32, placement: Placement, data: TextureData) {
+    // 場所のレイヤーがまだなければ増やす。命令は uploads の encoder に記録し、テクスチャごとには送らない
+    pub(crate) fn add(&mut self, uploads: &mut Uploads<'_>, slot: u32, placement: Placement, data: TextureData) {
         assert_eq!((placement.width, placement.height), (data.width, data.height), "テクスチャの中身の大きさが配置と違います");
 
         if placement.separate {
-            let texture = create_texture(device, (placement.outer_width, placement.outer_height), 1, self.mip_level_count);
+            let texture = create_texture(uploads.device, (placement.outer_width, placement.outer_height), 1, self.mip_level_count);
             let (array, single) = (array_view(&texture), layer_view(&texture, 0));
             self.separate.insert(slot, SeparateTexture { texture, array, single });
         } else if placement.layer >= self.layers {
-            self.add_layers(device, queue, placement.layer + 1);
+            self.add_layers(uploads, placement.layer + 1);
         }
 
-        self.upload(device, queue, slot, &placement, data);
+        self.upload(uploads, slot, &placement, data);
         self.placements.insert(slot, placement);
-        self.write_rect(device, queue, slot);
+        self.write_rect(uploads.device, uploads.queue, slot);
     }
 
     // 同じ大きさの新しい中身を、同じ場所に書き直す（update_texture_*）。配置と texture_rects の表は変わらない
-    pub(crate) fn update(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, slot: u32, data: TextureData) {
+    pub(crate) fn update(&mut self, uploads: &mut Uploads<'_>, slot: u32, data: TextureData) {
         let placement = *self.placements.get(&slot).expect("アトラスに置いていないテクスチャの中身を替えようとしました");
 
         assert_eq!((placement.width, placement.height), (data.width, data.height), "テクスチャの中身の大きさが配置と違います");
-        self.upload(device, queue, slot, &placement, data);
+        self.upload(uploads, slot, &placement, data);
     }
 
-    // 余白を付けて置き、ミップマップを作る
+    // 余白を付けて置き、ミップマップを作る（段数が 1 なら作らない）
     // RGBA はそのまま転送する。BGRA と外の絵は GPU の描画で並びを直して写す（CPU で並べ替えない、§11 外の GPU の絵）
-    fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, slot: u32, placement: &Placement, data: TextureData) {
-        let mut encoder = device.create_command_encoder(&Default::default());
+    fn upload(&mut self, uploads: &mut Uploads<'_>, slot: u32, placement: &Placement, data: TextureData) {
+        let (device, queue) = (uploads.device, uploads.queue);
+        let encoder = &mut *uploads.encoder;
         let target = self.separate.get(&slot).map_or(&self.texture, |separate| &separate.texture).clone();
 
         match data.contents {
@@ -174,21 +196,19 @@ impl Atlas {
                     wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(data.width * 4), rows_per_image: Some(data.height) },
                     wgpu::Extent3d { width: data.width, height: data.height, depth_or_array_layers: 1 },
                 );
-                self.blit.copy(device, &mut encoder, &target, &source, placement);
+                self.blit.copy(device, encoder, &target, &source, placement);
             }
             TextureContents::External(frame) => {
-                self.blit.copy(device, &mut encoder, &target, frame.texture(), placement);
-                frame.release(&mut encoder);
+                self.blit.copy(device, encoder, &target, frame.texture(), placement);
+                frame.release(encoder);
                 // 次に替えるか解除するまで持つ（使う側との約束）
                 self.sources.insert(slot, frame.texture().clone());
             }
         }
 
         for level in 1..self.mip_level_count {
-            self.mipmap.generate(device, &mut encoder, &target, placement, level);
+            self.mipmap.generate(device, encoder, &target, placement, level);
         }
-
-        queue.submit([encoder.finish()]);
     }
 
     // BGRA を転送する Bgra8Unorm のテクスチャ。同じ大きさの前のものがあれば使い回す
@@ -311,26 +331,27 @@ impl Atlas {
 
     // needed 枚以上、max_layers まで増やす。より多いレイヤーのテクスチャを作り、既存の内容をコピーして差し替える（§11 容量を超えた場合）
     // ResourceManager が max_layers を超える場所を渡すことはない
-    fn add_layers(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, needed: u32) {
+    fn add_layers(&mut self, uploads: &mut Uploads<'_>, needed: u32) {
+        let device = uploads.device;
         let current = self.layers;
 
         assert!(needed <= self.max_layers, "テクスチャアトラスのレイヤー数が max_layers（{}）を超えます", self.max_layers);
         self.layers = ((current as f32 * self.growth_factor).ceil() as u32).max(needed).min(self.max_layers);
 
         let texture = create_texture(device, (self.size, self.size), self.layers, self.mip_level_count);
-        // 新しいテクスチャへの書き込み（write_texture）より先に、コピーを終えておく
-        let mut encoder = device.create_command_encoder(&Default::default());
-
+        // このフレームにここまで記録した命令（古い絵のミップマップなど）の後に、コピーを記録する
         for level in 0..self.mip_level_count {
             let size = (self.size >> level).max(1);
-            encoder.copy_texture_to_texture(
+            uploads.encoder.copy_texture_to_texture(
                 wgpu::TexelCopyTextureInfo { texture: &self.texture, mip_level: level, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
                 wgpu::TexelCopyTextureInfo { texture: &texture, mip_level: level, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
                 wgpu::Extent3d { width: size, height: size, depth_or_array_layers: current },
             );
         }
 
-        queue.submit([encoder.finish()]);
+        // 新しいテクスチャへの書き込み（write_texture）より先にコピーを終えるため、ここで送る
+        // （write_texture は次の submit の命令より先に届くので、送らずに続けると、コピーが新しい中身を古い中身で上書きする）
+        uploads.flush();
         self.view = array_view(&texture);
         self.texture = texture;
         self.layer_views.clear();

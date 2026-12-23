@@ -189,7 +189,16 @@ impl Renderer {
     }
 
     // end_frame の「2. リソースの反映」
-    pub(crate) fn apply_resource_changes(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, resources: &mut ResourceManager) {
+    // テクスチャのミップマップ・写しの命令は encoder（そのフレームのもの）に記録し、テクスチャごとには submit しない（§11 ミップマップ）
+    pub(crate) fn apply_resource_changes(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        resources: &mut ResourceManager,
+    ) {
+        let mut uploads = crate::texture::atlas::Uploads { device, queue, encoder };
+
         for change in resources.take_changes() {
             match change {
                 ResourceChange::ShaderAdded(id) => {
@@ -210,12 +219,12 @@ impl Renderer {
                 ResourceChange::TextureAdded(id) => {
                     // 転送した後、ResourceManager 側の画像は捨てる（§11 GPU との分担）
                     if let Some(data) = resources.take_texture_data(id) {
-                        self.atlas.add(device, queue, id.slot(), resources.texture_placement(id), data);
+                        self.atlas.add(&mut uploads, id.slot(), resources.texture_placement(id), data);
                     }
                 }
                 ResourceChange::TextureUpdated(id) => {
                     if let Some(data) = resources.take_texture_data(id) {
-                        self.atlas.update(device, queue, id.slot(), data);
+                        self.atlas.update(&mut uploads, id.slot(), data);
                     }
                 }
                 ResourceChange::TextureRemoved(id) => self.atlas.remove(id.slot()),
