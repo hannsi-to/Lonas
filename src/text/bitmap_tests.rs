@@ -170,12 +170,25 @@ fn hide_box_uses_the_fill_slot() {
 
 #[test]
 fn evicted_glyph_is_placed_again_without_rewriting_vertices() {
+    evicted_glyph_is_placed_again(None);
+}
+
+// 持ち続ける画素の上限を超えて画素を捨てた後でも、追い出されたグリフは同じ番号・同じ画素で置き直される（§13 グリフの番号と、追い出した後）
+#[test]
+fn evicted_glyph_is_placed_again_after_its_pixels_were_dropped() {
+    evicted_glyph_is_placed_again(Some(0));
+}
+
+fn evicted_glyph_is_placed_again(pixels_max_bytes: Option<usize>) {
     let mut config = sample_config();
     // グリフが数個しか入らない小さなアトラス。レイヤーは増やせない
     config.glyph_atlas.size = 48;
     config.glyph_atlas.initial_layers = 1;
     config.glyph_atlas.max_layers = 1;
     let Some(mut scene) = scene(config) else { return };
+    if let Some(max_bytes) = pixels_max_bytes {
+        scene.resources.set_glyph_pixels_max_bytes(max_bytes);
+    }
     // 32px の字は余白を含めて 17×19 画素ほどで、48 画素のレイヤーには 4 個ほどしか入らない
     let style = style(scene.font, 32.0);
     let first = scene.resources.layout_text(&style, &Formatted::plain("e"));
@@ -204,6 +217,12 @@ fn evicted_glyph_is_placed_again_without_rewriting_vertices() {
     }
     assert!(evicted, "「e」が追い出されませんでした");
     assert_eq!(scene.gpu.renderer().glyph_atlas().layer_count(), 1);
+    if pixels_max_bytes == Some(0) {
+        // そのフレームに使わなかったグリフの画素は、すべて捨ててある。番号は残る
+        let key = BitmapKey::new(glyph.font, glyph.glyph_id, 32, Hinting::None, 0.0, 0.0);
+        assert!(scene.resources.bitmap_glyph(&key).raster.pixels.is_empty());
+        assert_eq!(scene.resources.bitmap_glyph(&key).slot, slot);
+    }
 
     // また使うと、同じ番号のまま置き直される。頂点は前と同じで、転送も起きない
     scene.gpu.begin_frame();
@@ -313,3 +332,75 @@ fn light_hinting_keeps_advances_and_snaps_horizontal_edges() {
     assert!((light.width as i32 - none.width as i32).abs() <= 1);
 }
 
+
+// 持ち続ける画素の上限：超えたら、そのフレームに使わなかったグリフの画素だけを捨てる。番号・大きさは残り、
+// アトラスにある間は作り直さない。アトラスから追い出された後に使うと、上限（max_new_glyphs_per_frame）に数えずに作り直す
+#[test]
+fn glyph_pixels_over_the_budget_are_dropped_and_restored_on_demand() {
+    let mut config = ResourceConfig::for_tests();
+    config.text.max_new_glyphs_per_frame = Some(1);
+    let mut resources = ResourceManager::new(config);
+    let font = resources.register_font(LATIN).unwrap();
+    let layout = resources.layout_text(&style(font, 24.0), &Formatted::plain("abc"));
+    let keys: Vec<BitmapKey> = layout.glyphs().iter().map(|glyph| BitmapKey::new(glyph.font, glyph.glyph_id, 24, Hinting::None, 0.0, 0.0)).collect();
+
+    resources.prepare_glyphs(&layout, GlyphMethod::Bitmap { hinting: Hinting::None }, 1.0);
+    let original: Vec<_> = keys.iter().map(|key| (resources.bitmap_glyph(key).slot, resources.bitmap_glyph(key).raster.clone())).collect();
+    let total: usize = original.iter().map(|(_, raster)| raster.pixels.len()).sum();
+    assert_eq!(resources.bitmap_cache_mut().pixel_bytes(), total);
+
+    // end_frame がアトラスに置いたことにする
+    let place = |resources: &mut ResourceManager| {
+        for slot in resources.bitmap_cache_mut().take_uploads() {
+            resources.bitmap_cache_mut().set_resident(slot, true);
+        }
+    };
+    place(&mut resources);
+
+    // 上限の中なら捨てない。そのフレームに使ったグリフも捨てない
+    resources.finish_text_frame();
+    resources.finish_text_frame();
+    assert_eq!(resources.bitmap_cache_mut().pixel_bytes(), total);
+    resources.set_glyph_pixels_max_bytes(0);
+    resources.prepare_glyphs(&layout, GlyphMethod::Bitmap { hinting: Hinting::None }, 1.0);
+    resources.finish_text_frame();
+    assert_eq!(resources.bitmap_cache_mut().pixel_bytes(), total);
+
+    // 使わなかったフレームの終わりに、画素だけを捨てる
+    resources.finish_text_frame();
+    assert_eq!(resources.bitmap_cache_mut().pixel_bytes(), 0);
+    assert_eq!(resources.bitmap_cache_mut().len(), 3);
+    for (key, (slot, raster)) in keys.iter().zip(&original) {
+        let glyph = resources.bitmap_glyph(key);
+        assert_eq!(glyph.slot, *slot);
+        assert!(glyph.raster.pixels.is_empty());
+        assert_eq!((glyph.raster.left, glyph.raster.top, glyph.raster.width, glyph.raster.height), (raster.left, raster.top, raster.width, raster.height));
+    }
+
+    // アトラスにある間は、使っても作り直さない
+    assert!(keys.iter().all(|&key| resources.ensure_bitmap(key, true)));
+    assert_eq!(resources.bitmap_cache_mut().pixel_bytes(), 0);
+    assert!(resources.bitmap_cache_mut().take_uploads().is_empty());
+
+    // アトラスから追い出された後に使うと、同じ番号・同じ画素で作り直し、置く要求を溜める。1 フレームの上限（1 つ）には数えない
+    for (slot, _) in &original {
+        resources.bitmap_cache_mut().set_resident(*slot, false);
+    }
+    assert!(keys.iter().all(|&key| resources.ensure_bitmap(key, true)));
+    assert!(keys.iter().all(|&key| resources.ensure_bitmap(key, true)), "同じフレームの 2 回目");
+    for (key, (slot, raster)) in keys.iter().zip(&original) {
+        assert_eq!(resources.bitmap_glyph(key).slot, *slot);
+        assert_eq!(&resources.bitmap_glyph(key).raster, raster);
+    }
+    assert_eq!(resources.bitmap_cache_mut().pixel_bytes(), total);
+    let mut uploads = resources.bitmap_cache_mut().take_uploads();
+    uploads.sort_unstable();
+    let mut slots: Vec<u32> = original.iter().map(|(slot, _)| *slot).collect();
+    slots.sort_unstable();
+    assert_eq!(uploads, slots);
+
+    // 登録を解除すると、数えていた分も消える
+    place(&mut resources);
+    resources.unregister_font(font);
+    assert_eq!(resources.bitmap_cache_mut().pixel_bytes(), 0);
+}

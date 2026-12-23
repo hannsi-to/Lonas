@@ -171,7 +171,7 @@ impl OutlinePen for Recorder {
 // グリフの輪郭を三角形化する。輪郭のないグリフ（空白など）・読めないグリフは空の形
 // bold・outline は em に対する割合（ShapeKey と同じ値）
 pub(crate) fn tessellate_glyph(font: &FontData, key: &ShapeKey) -> GlyphShape {
-    let Ok(font_ref) = FontRef::from_index(font.bytes.as_slice(), 0) else {
+    let Ok(font_ref) = FontRef::from_index(font.bytes(), 0) else {
         return GlyphShape::default();
     };
     let Some(glyph) = font_ref.outline_glyphs().get(GlyphId::new(key.glyph)) else {

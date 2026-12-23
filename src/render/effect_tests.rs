@@ -593,3 +593,41 @@ fn color_target_samples_are_checked() {
         }
     }
 }
+
+// MSAA の色の絵に DrawView を並べても、どの DrawView の物も読む所の絵に出る（まとめるのは最後のパスと、写しの直前だけ）
+#[test]
+fn msaa_color_target_with_several_views_shows_all_of_them() {
+    let Some(mut scene) = scene(sample_config()) else { return };
+    let solid = shader(&mut scene, SOLID);
+    let mut second = DrawManager2D::new(&mut scene.gpu, Camera2D { position: Vector2f::ZERO, rotation: 0.0, zoom: 1.0 }, VertexLayout::PositionColorUv);
+    let target = scene.gpu.create_color_target_with_samples(16, 16, 4).expect("4 は必ず使える");
+    let plain = scene.gpu.create_color_target(16, 16);
+    let mut results = Vec::new();
+
+    for target in [target, plain] {
+        let mut left = object(&scene, solid);
+        let mut right = object(&scene, solid);
+        left.target(Some(target));
+        right.target(Some(target));
+
+        scene.gpu.begin_frame();
+        quad(&mut left, &mut scene.manager, [0.0, 0.0, 12.0, 16.0], [0.0, 0.0, 1.0, 1.0], [1.0, 0.0, 0.0, 1.0]);
+        quad(&mut right, &mut second, [8.0, 0.0, 8.0, 16.0], [0.0, 0.0, 1.0, 1.0], [0.0, 1.0, 0.0, 1.0]);
+        let views = [DrawView::new(&scene.manager), DrawView::new(&second)];
+        scene
+            .gpu
+            .end_frame_with_color_targets(
+                &mut scene.resources,
+                &[ColorTargetDraw { target, clear_color: Some(Color::BLACK), views: &views }],
+                &[],
+                &mut [&mut scene.manager, &mut second],
+            )
+            .unwrap();
+        results.push(scene.gpu.read_color_target(target));
+    }
+
+    assert_near(at(&results[0], 16, 2, 8), [255, 0, 0], "1 つ目の DrawView");
+    assert_near(at(&results[0], 16, 10, 8), [0, 255, 0], "2 つ目の DrawView（1 つ目の上）");
+    // 画素の境目に沿った四角のため、MSAA でもアンチエイリアスなしと同じ絵になる
+    assert!(results[0] == results[1], "MSAA でまとめた絵が、アンチエイリアスなしと違います");
+}

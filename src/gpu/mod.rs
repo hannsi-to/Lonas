@@ -303,7 +303,7 @@ impl GpuContext {
     }
 
     // create_color_target と同じ。MSAA の数を指定して作る（§10 色の絵のアンチエイリアス）。1 ならアンチエイリアスなし
-    // 描く所は MSAA の絵で、描くパスの終わりにいつも読む所の絵へまとめる。読む・写す（backdrop）・bind_texture は、まとめた方を使う
+    // 描く所は MSAA の絵で、その色の絵を描き終えた時（と、写しの直前）に読む所の絵へまとめる。読む・写す（backdrop）・bind_texture は、まとめた方を使う
     // 使えない数は UnsupportedSampleCount（サーフェスの set_anti_aliasing と同じ）
     pub fn create_color_target_with_samples(&mut self, width: u32, height: u32, samples: u32) -> Result<ColorTargetId, LonasError> {
         self.check_color_target_samples(samples)?;
@@ -394,6 +394,17 @@ impl GpuContext {
     // 反映済みの描く解像度の倍率（§11 描く解像度）。set_render_scale の値は、次の begin_frame の後に返る
     pub fn render_scale(&self, surface: SurfaceId) -> f32 {
         self.surface(surface).render_scale()
+    }
+
+    // サーフェスに描くための絵を手放す（§11 描かないサーフェスの絵を手放す）
+    // 手放すのは、MSAA の絵・深度・後処理の中間の絵・TAA の履歴と動きのベクトル・描く解像度の小さい絵・マスクの絵
+    // 止めた層など、しばらく描かないサーフェスで呼ぶ。次にそのサーフェスを end_frame に渡した時に、要る分だけ作り直す
+    // いつ呼んでもよい（begin_frame の前でも後でも、何度でも。持っていなければ何もしない）。設定（アンチエイリアス・倍率・マスク）は変わらない
+    // 作り直した絵に前の中身はない（大きさを変えた時と同じ）：TAA は履歴なしから始まり、アンチエイリアスを使っていて
+    // clear_color が None のサーフェスは、前のフレームまでに描いた物が残らない。毎フレーム消すサーフェスでは、描かれる物は変わらない
+    // 別の GpuContext の・削除済みの SurfaceId は panic
+    pub fn release_surface_targets(&mut self, surface: SurfaceId) {
+        self.surface_mut(surface).release_targets();
     }
 
     // カメラのカット。そのサーフェスの TAA の履歴を無効化する（§11）
@@ -539,8 +550,8 @@ impl GpuContext {
                 manager.staging.reclaim();
             }
 
-            // 2. リソースの反映
-            self.renderer.apply_resource_changes(&self.device, &self.queue, resource_manager);
+            // 2. リソースの反映。テクスチャのミップマップなどの命令は、このフレームの encoder に入る
+            self.renderer.apply_resource_changes(&self.device, &self.queue, &mut encoder, resource_manager);
             // このフレームの write_text は終わっている（グリフのアトラスへの配置は apply_resource_changes で済んでいる）
             // ベクターのキャッシュの追い出しとフレームの区切り（§13）
             #[cfg(feature = "text")]
@@ -685,9 +696,17 @@ impl GpuContext {
                 Some(color) => wgpu::LoadOp::Clear(to_wgpu_color(color)),
                 None => wgpu::LoadOp::Load,
             };
-            // MSAA の色の絵は、パスごとに読む所の絵へまとめる（写す・読むのは、まとめた方。§10 色の絵のアンチエイリアス）
-            fn begin<'e>(encoder: &'e mut wgpu::CommandEncoder, entry: &ColorTargetEntry, load: wgpu::LoadOp<wgpu::Color>) -> wgpu::RenderPass<'e> {
+            // MSAA の色の絵は、読む所の絵へまとめる（写す・読むのは、まとめた方。§10 色の絵のアンチエイリアス）
+            // まとめるのは、まとめた絵が要る所だけ（resolve が true のパス）：写し（backdrop）の直前のパスと、その色の絵の最後のパス
+            // MSAA の絵はパスをまたいで残る（StoreOp::Store）ため、途中のパスでまとめなくても最後の絵は同じ
+            fn begin<'e>(
+                encoder: &'e mut wgpu::CommandEncoder,
+                entry: &ColorTargetEntry,
+                load: wgpu::LoadOp<wgpu::Color>,
+                resolve: bool,
+            ) -> wgpu::RenderPass<'e> {
                 let (view, resolve_target) = entry.attachment();
+                let resolve_target = resolve_target.filter(|_| resolve);
 
                 encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("Lonas color target"),
@@ -704,30 +723,40 @@ impl GpuContext {
                 })
             }
 
-            for (view, prepared) in draw.views.iter().zip(per_target) {
-                let Some(prepared) = prepared else { continue };
+            // backdrop の物の前で描画のパスを区切り、ここまでの中身を写す（§10 ここまで描いた物の写し）
+            // 先にパスを並べ、次のパスの前に写すか・最後のパスかを見て、まとめる所を決める
+            let passes: Vec<_> = draw
+                .views
+                .iter()
+                .zip(per_target)
+                .filter_map(|(view, prepared)| prepared.as_ref().map(|prepared| (view, prepared)))
+                .flat_map(|(view, prepared)| {
+                    render::Renderer::segments(prepared).into_iter().map(move |(copy_before, batches)| (view, prepared, copy_before, batches))
+                })
+                .collect();
+
+            for (index, (view, prepared, copy_before, batches)) in passes.iter().enumerate() {
                 let manager = draw_managers[index_of[&view.manager]].core();
 
-                // backdrop の物の前で描画のパスを区切り、ここまでの中身を写す（§10 ここまで描いた物の写し）
-                for (copy_before, batches) in render::Renderer::segments(prepared) {
-                    if copy_before {
-                        if matches!(load, wgpu::LoadOp::Clear(_)) {
-                            drop(begin(&mut encoder, entry, load));
-                            load = wgpu::LoadOp::Load;
-                        }
-
-                        entry.copy_to_backdrop(&mut encoder);
+                if *copy_before {
+                    if matches!(load, wgpu::LoadOp::Clear(_)) {
+                        // この後すぐ写すため、まとめる
+                        drop(begin(&mut encoder, entry, load, true));
+                        load = wgpu::LoadOp::Load;
                     }
 
-                    let mut pass = begin(&mut encoder, entry, load);
-                    load = wgpu::LoadOp::Load;
-                    self.renderer.draw_batches(&mut pass, &self.heap, manager, prepared, batches);
+                    entry.copy_to_backdrop(&mut encoder);
                 }
+
+                let resolve = passes.get(index + 1).is_none_or(|next| next.2);
+                let mut pass = begin(&mut encoder, entry, load, resolve);
+                load = wgpu::LoadOp::Load;
+                self.renderer.draw_batches(&mut pass, &self.heap, manager, prepared, batches.clone());
             }
 
             // 描く物がなくても消す
             if matches!(load, wgpu::LoadOp::Clear(_)) {
-                drop(begin(&mut encoder, entry, load));
+                drop(begin(&mut encoder, entry, load, true));
             }
         }
 
@@ -746,8 +775,9 @@ impl GpuContext {
                     let pass_count = draws.map_or(1, |(views, _)| views.len().max(1));
 
                     for index in 0..pass_count {
+                        // MSAA の絵をレイヤーへまとめるのは、そのレイヤーの最後のパスだけ（途中でまとめても、次のパスが上書きする）
                         let (view, resolve_target) = match &textures.multisampled {
-                            Some(multisampled) => (multisampled, Some(layer_view)),
+                            Some(multisampled) => (multisampled, (index + 1 == pass_count).then_some(layer_view)),
                             None => (layer_view, None),
                         };
                         let load = if index == 0 { wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT) } else { wgpu::LoadOp::Load };
@@ -801,10 +831,13 @@ impl GpuContext {
                     }),
                     _ => None,
                 };
+                // MSAA の絵をサーフェスへまとめる（resolve）のは、最後のパスだけ。DrawView ごとにまとめると、
+                // 画面いっぱいのまとめを DrawView の数だけ繰り返す。MSAA の絵はパスをまたいで残るため、最後の絵は同じ
+                let resolve_target = pass_targets.resolve.filter(|_| index + 1 == pass_count);
                 let mut attachments = vec![Some(wgpu::RenderPassColorAttachment {
                     view: pass_targets.color,
                     depth_slice: None,
-                    resolve_target: pass_targets.resolve,
+                    resolve_target,
                     ops: wgpu::Operations { load: color_load, store: wgpu::StoreOp::Store },
                 })];
 
@@ -865,7 +898,9 @@ impl GpuContext {
         self.renderer.collect_unused(frame, self.config.gc_unused_frames);
 
         for manager in draw_managers.iter_mut().map(|manager| manager.core()) {
-            manager.staging.recall();
+            manager.staging.recall(frame);
+            // しばらく書き込みに使わなかった staging バッファを手放す（§6 転送：使わないチャンクを手放す）
+            manager.staging.trim(frame, self.config.gc_unused_frames);
             manager.finish_frame();
             manager.collect_unused_resources(frame, self.config.gc_unused_frames);
             manager.receive_reclaimed(self.heap.take_reclaimed(manager.id));
@@ -1004,6 +1039,12 @@ impl GpuContext {
     #[cfg(test)]
     pub(crate) fn surface_id_for_test(&self, index: u32) -> SurfaceId {
         SurfaceId(crate::slots::SlotId { owner: self.surfaces.owner(), index, generation: 0 })
+    }
+
+    // テストで、サーフェスに描くための絵を持っているか
+    #[cfg(test)]
+    pub(crate) fn has_surface_targets(&self, surface: SurfaceId) -> bool {
+        self.surface(surface).has_targets()
     }
 
     #[cfg(test)]

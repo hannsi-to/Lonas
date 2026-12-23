@@ -590,3 +590,38 @@ fn features_reach_the_shaper() {
     let proportional = width(vec![FontFeature { tag: *b"palt", value: 1 }]);
     assert!(proportional < full, "palt should narrow the punctuation: {proportional} < {full}");
 }
+
+// register_font_static・register_font_shared は、バイト列を写さずに使う。整形の結果は register_font と同じ（§13 フォントの登録）
+#[test]
+fn static_and_shared_fonts_are_not_copied() {
+    let Fonts { mut resources, latin, .. } = fonts();
+    let embedded = resources.register_font_static(LATIN).unwrap();
+    let shared: std::sync::Arc<Vec<u8>> = std::sync::Arc::new(LATIN.to_vec());
+    let from_shared = resources.register_font_shared(shared.clone()).unwrap();
+
+    // 渡したバイト列そのものを指している
+    assert_eq!(resources.font(embedded).bytes().as_ptr(), LATIN.as_ptr());
+    assert_eq!(resources.font(from_shared).bytes().as_ptr(), shared.as_ptr());
+    // register_font は写す
+    assert_ne!(resources.font(latin).bytes().as_ptr(), LATIN.as_ptr());
+    assert_eq!(resources.font(latin).bytes(), LATIN);
+
+    let positions = |resources: &ResourceManager, font: FontId| -> Vec<(u32, f32)> {
+        resources.layout_text(&style(vec![FontFamily::new(font)], None), &parse("Lonas AV")).glyphs().iter().map(|glyph| (glyph.glyph_id, glyph.position.x)).collect()
+    };
+    let expected = positions(&resources, latin);
+    assert!(!expected.is_empty());
+    assert_eq!(positions(&resources, embedded), expected);
+    assert_eq!(positions(&resources, from_shared), expected);
+
+    // 軸を変えた書体もバイト列を分け合う。すべて登録解除すると Arc を手放す
+    let variant = resources.register_font_variant(from_shared, &[]);
+    resources.unregister_font(from_shared);
+    assert!(std::sync::Arc::strong_count(&shared) > 1);
+    assert_eq!(positions(&resources, variant), expected);
+    resources.unregister_font(variant);
+    assert_eq!(std::sync::Arc::strong_count(&shared), 1);
+
+    assert!(matches!(resources.register_font_static(&[1, 2, 3]), Err(LonasError::InvalidFont)));
+    assert!(matches!(resources.register_font_shared(std::sync::Arc::new(vec![1u8, 2, 3])), Err(LonasError::InvalidFont)));
+}

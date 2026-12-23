@@ -286,6 +286,19 @@ impl SurfaceState {
         FrameTargets::ensure(&mut self.targets, device, size, self.anti_aliasing, format, motion_format, draws_3d)
     }
 
+    // 描くための絵（深度・アンチエイリアスの描画先・小さい絵・マスクの絵）を手放す。次に描く時に prepare_targets・masks.prepare が作り直す
+    // 作り直すと prepare_targets が true を返すため、TAA の履歴は使われない
+    pub(crate) fn release_targets(&mut self) {
+        self.targets = None;
+        self.scaled = None;
+        self.masks.release_textures();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_targets(&self) -> bool {
+        self.targets.is_some() || self.scaled.is_some() || self.masks.textures().is_some()
+    }
+
     // テストで、小さい絵の大きさ（倍率が 1 なら None）
     #[cfg(test)]
     pub(crate) fn scaled_size(&self) -> Option<(u32, u32)> {

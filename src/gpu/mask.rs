@@ -98,6 +98,11 @@ impl SurfaceMasks {
         self.textures.as_ref()
     }
 
+    // 画像を手放す。マスクの割り当て（レイヤー）は残し、次の prepare で作り直す（中身は毎フレーム描き直す）
+    pub(crate) fn release_textures(&mut self) {
+        self.textures = None;
+    }
+
     pub(crate) fn textures(&self) -> Option<&MaskTextures> {
         self.textures.as_ref()
     }

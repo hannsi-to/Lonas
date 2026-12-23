@@ -16,7 +16,7 @@ use crate::wgsl::Dimension;
 use shader::{CheckedShader, ShaderReflection, check_conventions, check_fits, check_wgsl};
 use crate::slots::{SlotId, Slots};
 #[cfg(feature = "text")]
-use crate::text::bitmap::{BitmapCache, BitmapGlyph, BitmapKey, DistanceSettings};
+use crate::text::bitmap::{BitmapCache, BitmapGlyph, BitmapKey, DistanceSettings, Touched};
 #[cfg(feature = "text")]
 use crate::text::vector::{GlyphShape, ShapeKey, VectorCache, tessellate_glyph};
 #[cfg(feature = "text")]
@@ -104,6 +104,9 @@ pub struct ResourceManager {
     // ラスタライズしたグリフと、グリフの番号（§13 グリフのアトラス）
     #[cfg(feature = "text")]
     bitmap_cache: BitmapCache,
+    // 持ち続けるグリフの画素の合計の上限（バイト）。テストで小さくする
+    #[cfg(feature = "text")]
+    glyph_pixels_max_bytes: usize,
     // Sdf / Msdf の太らせる量を切り詰めた警告を出したか
     #[cfg(feature = "text")]
     warned_thickening: std::sync::atomic::AtomicBool,
@@ -142,6 +145,8 @@ impl ResourceManager {
             vector_cache: VectorCache::default(),
             #[cfg(feature = "text")]
             bitmap_cache: BitmapCache::default(),
+            #[cfg(feature = "text")]
+            glyph_pixels_max_bytes: crate::text::bitmap::PIXELS_MAX_BYTES,
             #[cfg(feature = "text")]
             warned_thickening: std::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "text")]
@@ -313,8 +318,23 @@ impl ResourceManager {
 
     // TrueType / OpenType のフォントを登録する。読めなければ Err（§13 フォントの登録）
     #[cfg(feature = "text")]
+    // バイト列は ResourceManager が持つ。&[u8]・include_bytes! の値を渡すと、ここでヒープに写す
+    // 写したくない時は register_font_static・register_font_shared を使う
     pub fn register_font(&mut self, bytes: impl Into<Vec<u8>>) -> Result<FontId, LonasError> {
-        let font = FontData::new(bytes.into()).ok_or(LonasError::InvalidFont)?;
+        self.register_font_shared(std::sync::Arc::new(bytes.into()))
+    }
+
+    // register_font と同じ。プログラムに埋め込んだバイト列（include_bytes! の値など）を、写さずにそのまま使う（§13 フォントの登録）
+    #[cfg(feature = "text")]
+    pub fn register_font_static(&mut self, bytes: &'static [u8]) -> Result<FontId, LonasError> {
+        self.register_font_shared(std::sync::Arc::new(bytes))
+    }
+
+    // register_font と同じ。使う側と分け合うバイト列（Arc<Vec<u8>>・メモリに写したファイルなど）を、写さずにそのまま使う（§13 フォントの登録）
+    // 登録を解除し、その書体（register_font_variant で作ったものを含む）がすべて無くなると、Arc を手放す
+    #[cfg(feature = "text")]
+    pub fn register_font_shared(&mut self, bytes: std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>) -> Result<FontId, LonasError> {
+        let font = FontData::new(bytes).ok_or(LonasError::InvalidFont)?;
 
         Ok(FontId(self.fonts.insert(font)))
     }
@@ -395,8 +415,19 @@ impl ResourceManager {
     // ensure_vector_shape と同じ数を数える（上限は描き方によらず共通、§13 グリフを作る負担を分ける）
     #[cfg(feature = "text")]
     pub(crate) fn ensure_bitmap(&mut self, key: BitmapKey, limited: bool) -> bool {
-        if self.bitmap_cache.touch(&key, self.text_frame).is_some() {
-            return true;
+        let distance = DistanceSettings { em_size: self.text_config.sdf_em_size, range: self.text_config.sdf_range };
+
+        match self.bitmap_cache.touch(&key, self.text_frame) {
+            Some(Touched::Ready) => return true,
+            // 画素を捨てたグリフが、アトラスから追い出された後にまた使われた。同じ番号のまま画素を作り直す
+            // 一度描いた字が消えないよう、max_new_glyphs_per_frame の数には入れない（§13 グリフの番号と、追い出した後）
+            Some(Touched::NeedsPixels) => {
+                let font = self.fonts.get(key.font.0).expect("登録解除済みの FontId です");
+                self.bitmap_cache.restore_pixels(font, &key, distance);
+
+                return true;
+            }
+            None => {}
         }
 
         if limited && self.text_config.max_new_glyphs_per_frame.is_some_and(|max| self.new_glyphs >= max) {
@@ -404,7 +435,6 @@ impl ResourceManager {
         }
 
         let font = self.fonts.get(key.font.0).expect("登録解除済みの FontId です");
-        let distance = DistanceSettings { em_size: self.text_config.sdf_em_size, range: self.text_config.sdf_range };
         self.bitmap_cache.insert(font, key, self.text_frame, distance);
 
         if limited {
@@ -442,6 +472,12 @@ impl ResourceManager {
         thickening
     }
 
+    // テストで、持ち続けるグリフの画素の上限を変える
+    #[cfg(all(test, feature = "text"))]
+    pub(crate) fn set_glyph_pixels_max_bytes(&mut self, max_bytes: usize) {
+        self.glyph_pixels_max_bytes = max_bytes;
+    }
+
     #[cfg(feature = "text")]
     pub(crate) fn text_frame(&self) -> u64 {
         self.text_frame
@@ -451,6 +487,8 @@ impl ResourceManager {
     #[cfg(feature = "text")]
     pub(crate) fn finish_text_frame(&mut self) {
         self.vector_cache.evict(self.text_config.vector_cache_max_bytes, self.text_frame);
+        // このフレームに置くグリフは、もうアトラスへ送ってある（apply_resource_changes）
+        self.bitmap_cache.trim_pixels(self.glyph_pixels_max_bytes, self.text_frame);
         self.new_glyphs = 0;
         self.text_frame += 1;
     }

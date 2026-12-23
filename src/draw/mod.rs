@@ -370,6 +370,13 @@ macro_rules! draw_manager {
                 self.core.layout
             }
 
+            // 転送に使う staging バッファのうち、書き込み中でないものをすべて手放す（§6 転送：使わないチャンクを手放す）
+            // 止めた層など、しばらく end_frame に渡さない DrawManager* で呼ぶ（渡している間は、使わない分を end_frame が自分で手放す）
+            // いつ呼んでもよい。このフレームに end した Object* の書き込みは残り、次に書く時は新しく作り直す。描かれる物は変わらない
+            pub fn release_staging_buffers(&mut self) {
+                self.core.staging.release_idle();
+            }
+
             // サーフェスごとにカメラを差し替える・切り取るための DrawView を作る（§11 同じ DrawManager* を複数のサーフェスに描く）
             pub fn view(&self) -> DrawViewBuilder<$camera> {
                 DrawViewBuilder::new(DrawView::new(self))

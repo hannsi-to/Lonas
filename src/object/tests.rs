@@ -1183,3 +1183,104 @@ fn end_frame_rejects_different_resource_bindings() {
     gpu.begin_frame();
     assert!(panic_message(|| end_frame(&mut gpu, &mut resources, &mut manager)).contains("ResourceConfig::bindings"));
 }
+
+// staging バッファのチャンクの大きさは書く量に合わせる。使わなくなったチャンクは手放す（§6 転送：使わないチャンクを手放す）
+#[test]
+fn staging_chunks_start_small_and_idle_ones_are_released() {
+    let Some(mut gpu) = headless(sample_config()) else { return };
+    let mut resources = ResourceManager::new(ResourceConfig::for_tests());
+    let mut manager = DrawManager2D::new(&mut gpu, camera_2d(), VertexLayout::PositionColor);
+    let mut object = new_triangle(&gpu, MemoryUpdateType::Dynamic);
+    let chunk_size = gpu.config().staging_chunk_size;
+    let unused_frames = gpu.config().gc_unused_frames;
+    let mut frame = |gpu: &mut GpuContext, manager: &mut DrawManager2D, object: Option<(&mut Object2D, f32)>, extra: &[usize]| {
+        gpu.begin_frame();
+        if let Some((object, x)) = object {
+            object.begin();
+            triangle(object, x);
+            object.end(manager);
+        }
+        for &bytes in extra {
+            manager.core.staging.write(&vec![0; bytes]);
+        }
+        end_frame(gpu, &mut resources, manager);
+        let _ = gpu.device().poll(wgpu::PollType::wait_indefinitely());
+    };
+
+    // 少ししか書かない DrawManager は、staging_chunk_size（1 MiB）より小さいチャンク 1 つで済む
+    frame(&mut gpu, &mut manager, Some((&mut object, 0.0)), &[]);
+    assert_eq!(manager.core.staging.total_bytes(), 64 << 10);
+    assert!(manager.core.staging.total_bytes() < chunk_size);
+
+    // 1 つのチャンクに収まらない量を書いたフレームは、ここまでに書いた量の 2 倍が入るチャンクを足す（上限は staging_chunk_size）
+    frame(&mut gpu, &mut manager, Some((&mut object, 1.0)), &[48 << 10; 4]);
+    let (active, free, in_flight) = manager.core.staging.chunk_counts();
+    assert_eq!(active + free + in_flight, 3);
+    assert_eq!(manager.core.staging.total_bytes(), (64 + 128 + 512) << 10);
+
+    // 同じ量を書く次のフレームからは、その量が入るチャンク 1 つで済む（新しく作らない）
+    frame(&mut gpu, &mut manager, Some((&mut object, 2.0)), &[48 << 10; 4]);
+    assert_eq!(manager.core.staging.total_bytes(), (64 + 128 + 512) << 10);
+    // 使ったのは 1 つだけ（map し直している途中）
+    assert_eq!(manager.core.staging.chunk_counts(), (0, 2, 1));
+
+    frame(&mut gpu, &mut manager, None, &[(3 << 20) + 4]);
+    assert!(manager.core.staging.total_bytes() > 3 << 20, "チャンクより大きい書き込みは、専用のチャンクに入る");
+
+    // 少ししか書かないフレームが続くと、使わなかったチャンクを手放す。使っているチャンクは残る
+    for index in 0..2 * unused_frames {
+        frame(&mut gpu, &mut manager, Some((&mut object, index as f32)), &[]);
+    }
+    let (active, free, in_flight) = manager.core.staging.chunk_counts();
+    assert_eq!(active + free + in_flight, 1, "使わなかったチャンクが残っています");
+    assert_eq!(manager.core.staging.total_bytes(), 64 << 10, "一度だけ要った大きいチャンクが残っています");
+
+    // 何も書かないフレームが続くと、すべて手放す。次に書く時は、また小さいチャンクから
+    for _ in 0..unused_frames + 2 {
+        frame(&mut gpu, &mut manager, None, &[]);
+    }
+    assert_eq!(manager.core.staging.total_bytes(), 0);
+    frame(&mut gpu, &mut manager, Some((&mut object, 5.0)), &[]);
+    assert_eq!(manager.core.staging.total_bytes(), 64 << 10);
+}
+
+// release_staging_buffers は、いつ呼んでも描く物を変えない（§6 転送：使わないチャンクを手放す）
+#[test]
+fn release_staging_buffers_keeps_pending_writes() {
+    let Some(mut gpu) = headless(sample_config()) else { return };
+    let mut resources = ResourceManager::new(ResourceConfig::for_tests());
+    let mut manager = DrawManager2D::new(&mut gpu, camera_2d(), VertexLayout::PositionColor);
+    let mut object = new_triangle(&gpu, MemoryUpdateType::Dynamic);
+
+    // フレームの外：map し直している途中のチャンクも、空きのチャンクも手放す
+    gpu.begin_frame();
+    object.begin();
+    triangle(&mut object, 0.0);
+    object.end(&mut manager);
+    end_frame(&mut gpu, &mut resources, &mut manager);
+    assert_eq!(manager.core.staging.chunk_counts(), (0, 0, 1));
+    manager.release_staging_buffers();
+    manager.release_staging_buffers();
+    assert_eq!(manager.core.staging.chunk_counts(), (0, 0, 0));
+    assert_eq!(manager.core.staging.total_bytes(), 0);
+
+    // end の後・end_frame の前：このフレームの書き込みは残り、ヒープに届く
+    gpu.begin_frame();
+    object.begin();
+    triangle(&mut object, 7.0);
+    object.end(&mut manager);
+    manager.release_staging_buffers();
+    assert_eq!(manager.core.staging.chunk_counts(), (1, 0, 0));
+    end_frame(&mut gpu, &mut resources, &mut manager);
+    assert_eq!(read_vertices(&gpu, gpu.heap(), &object, VertexLayout::PositionColor), expected_vertices(&object, VertexLayout::PositionColor));
+
+    // 手放した後のフレームも、いつも通り書ける
+    let _ = gpu.device().poll(wgpu::PollType::wait_indefinitely());
+    manager.release_staging_buffers();
+    gpu.begin_frame();
+    object.begin();
+    triangle(&mut object, 9.0);
+    object.end(&mut manager);
+    end_frame(&mut gpu, &mut resources, &mut manager);
+    assert_eq!(read_vertices(&gpu, gpu.heap(), &object, VertexLayout::PositionColor), expected_vertices(&object, VertexLayout::PositionColor));
+}

@@ -10,7 +10,7 @@ pub struct LonasConfig {
     pub instance_growth_warning_frames: Option<u32>,
     /// 用途ごとのメモリ空間の割り当て量（§6）
     pub memory: MemoryConfig,
-    /// staging バッファのチャンクの大きさ（バイト、§6 転送）
+    /// staging バッファのチャンクの大きさの上限（バイト、§6 転送）。チャンクは 64 KiB から始め、足りない時だけここまで大きくする
     pub staging_chunk_size: u64,
     /// Dynamic 領域が不足したときの拡張倍率（§6）
     /// 拡張後の容量 = max(現在の容量 × この値, 現在の容量 + 必要なサイズ)
