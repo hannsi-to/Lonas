@@ -517,3 +517,79 @@ fn changed_bindings_are_not_served_from_the_previous_frame() {
         assert_near(at(&scene.gpu.read_color_target(result), 2, 0, 0), expected, &format!("{frame} フレーム目"));
     }
 }
+
+// 斜めの縁の三角（左上の半分）を色の絵に描き、縁の中間の色（赤の 0 と 255 の間）の画素を数える
+// with_backdrop なら、その上に写しの赤と緑を 2 回入れ替える物を重ねる（写しを取った後も縁が残るか）
+fn partial_edge_pixels(scene: &mut Scene, target: ColorTargetId, with_backdrop: bool) -> usize {
+    let solid = shader(scene, SOLID);
+    let swap = shader(scene, SWAP);
+    let mut triangle = object(scene, solid);
+    triangle.target(Some(target)).layer(0);
+
+    scene.gpu.begin_frame();
+    triangle.begin();
+    for (x, y) in [(0.0, 0.0), (16.0, 0.0), (0.0, 16.0)] {
+        triangle.vertex(Vertex::new_position_color_uv(x, y, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0));
+    }
+    triangle.end(&mut scene.manager);
+    let mut swaps = Vec::new();
+    if with_backdrop {
+        for layer in [1, 2] {
+            let mut copy = object(scene, swap);
+            copy.target(Some(target)).layer(layer).backdrop(Some(0));
+            quad(&mut copy, &mut scene.manager, [0.0, 0.0, 16.0, 16.0], [0.0, 0.0, 1.0, 1.0], [1.0; 4]);
+            swaps.push(copy);
+        }
+    }
+
+    let views = [DrawView::new(&scene.manager)];
+    scene
+        .gpu
+        .end_frame_with_color_targets(
+            &mut scene.resources,
+            &[ColorTargetDraw { target, clear_color: Some(Color::BLACK), views: &views }],
+            &[SurfaceDraw { surface: scene.surface, clear_color: Some(Color::BLACK), views: &views, masks: &[] }],
+            &mut [&mut scene.manager],
+        )
+        .unwrap();
+
+    scene.gpu.read_color_target(target).iter().filter(|pixel| (8..248).contains(&pixel[0])).count()
+}
+
+// MSAA の色の絵：縁に中間の色が出る。写し（backdrop）を取った後も残る。数を 1 に戻すと出ない（§10 色の絵のアンチエイリアス）
+#[test]
+fn multisampled_color_targets_smooth_edges() {
+    let Some(mut scene) = scene(sample_config()) else { return };
+
+    let plain = scene.gpu.create_color_target(16, 16);
+    assert_eq!(scene.gpu.color_target_samples(plain), 1);
+    assert_eq!(partial_edge_pixels(&mut scene, plain, false), 0, "1 サンプルの縁は 0 か 255");
+
+    let smooth = scene.gpu.create_color_target_with_samples(16, 16, 4).expect("4 は必ず使える");
+    assert_eq!(scene.gpu.color_target_samples(smooth), 4);
+    assert!(partial_edge_pixels(&mut scene, smooth, false) > 8, "4 サンプルの縁に中間の色が無い");
+    assert!(partial_edge_pixels(&mut scene, smooth, true) > 8, "写しを取った後の縁に中間の色が無い");
+
+    scene.gpu.set_color_target_samples(smooth, 1).unwrap();
+    assert_eq!(scene.gpu.color_target_samples(smooth), 1);
+    assert_eq!(partial_edge_pixels(&mut scene, smooth, false), 0, "1 に戻した縁");
+}
+
+// 使えない数は UnsupportedSampleCount で、数は替わらない。通した数は描ける
+#[test]
+fn color_target_samples_are_checked() {
+    let Some(mut scene) = scene(sample_config()) else { return };
+    let target = scene.gpu.create_color_target(16, 16);
+
+    match scene.gpu.set_color_target_samples(target, 3) {
+        Err(crate::error::LonasError::UnsupportedSampleCount { requested: 3, supported }) => assert!(supported.contains(&4)),
+        other => panic!("3 サンプルが通った: {other:?}"),
+    }
+    assert_eq!(scene.gpu.color_target_samples(target), 1);
+
+    for samples in [2, 8, 16] {
+        if scene.gpu.set_color_target_samples(target, samples).is_ok() {
+            assert!(partial_edge_pixels(&mut scene, target, false) > 4, "{samples} サンプルの縁");
+        }
+    }
+}

@@ -1643,7 +1643,11 @@ pub enum AddressMode { ClampToEdge, Repeat, MirrorRepeat }
 - **描く順：**`color_targets` を渡した順（パス 1 → パス 2 → …）、その後に `surfaces`。前に描いた色の絵は、後の色の絵・サーフェスで読める。描かない色の絵は前の中身を残す（作った時は透明な黒）
 - **描く物の選び方：**`ColorTargetDraw::views` の `DrawManager*` の物のうち、`target(Some(その色の絵))` の物だけを描く。サーフェス・マスクの `views` は `target(None)` の物だけを描く。1 つの `DrawManager2D` の物を、パスごとに描き分けられる
   - 描く物の順は §10 描画順（`layer`、同じ `layer` は `end` の順）。カメラの大きさは色の絵の大きさ
-  - 色の絵はアンチエイリアスなし（1 サンプル）、深度なし、マスクなし（`mask()` は使わず警告）。形式は `Rgba8UnormSrgb`（サーフェス・アトラスと同じく線形の値を書き、読むと線形に戻る）
+  - 色の絵は深度なし、マスクなし（`mask()` は使わず警告）。形式は `Rgba8UnormSrgb`（サーフェス・アトラスと同じく線形の値を書き、読むと線形に戻る）
+  - **アンチエイリアス（後で足した。Aevon の頼み）：** `create_color_target` は 1 サンプル（アンチエイリアスなし）。`create_color_target_with_samples(width, height, samples)` で MSAA の数を指定して作り、`set_color_target_samples` で替え、`color_target_samples` で読む。使えない数は `UnsupportedSampleCount`（サーフェスの `set_anti_aliasing` と同じ。色の絵の形式で調べる）
+    - 中身は、描く所の MSAA の絵と、読む所の 1 枚の絵の 2 つ。描くパスの終わりにいつも読む所へまとめる（resolve）。`bind_texture`・写し（backdrop）・`read` が使うのは、まとめた方。写しの前でパスを区切る所でも、まとめてから写す
+    - 数を替えると MSAA の絵を作り直すので、描く所の前の中身は残らない（`clear_color` が `None` でも、次に描く時は透明な黒から）。読む所の絵は、次に描くまで前の中身のまま
+    - なぜ：後ろを読む効果のために場面を色の絵に描くと（§10 ここまで描いた物の写し）、その場面の物の縁にサーフェスの MSAA が効かなくなるため（Aevon の後ろのぼかしの層）
   - 誤用（panic、`end_frame_with_color_targets` の始め）：別の `GpuContext` の・消した `ColorTargetId`、同じ色の絵を 2 回、1 つの色の絵の `views` に同じ `DrawManager*` を 2 回
   - 却下案：1 つのフレームで同じ色の絵を何度も描く（物の `target` で描き分けるため、2 回目にも同じ物が描かれる）。使い回したい時は、別の色の絵を作る
 - **何枚かのテクスチャ：**`bind_texture` で 0〜7 番に結ぶ。`texture()`（1 枚・`texture_rects`）はそのまま使え、別の物
@@ -1669,7 +1673,7 @@ fn lonas_sample_grad(i: u32, uv: vec2<f32>, ddx: vec2<f32>, ddy: vec2<f32>) -> v
 fn lonas_texture_size(i: u32) -> vec2<f32>                                    // 画素。結んでいなければ 0
 ```
 
-- 試し：`src/render/effect_tests.rs`。横と縦の 2 パスのぼかしを色の絵 2 枚で描き、同じフレームのサーフェスで読む。余白 0 のアトラスで UV を −7〜10 にずらしても、隣の絵が見えない（3 つの読み方 × 線形・最近傍）。写しを続けて 2 回取る
+- 試し：`src/render/effect_tests.rs`。横と縦の 2 パスのぼかしを色の絵 2 枚で描き、同じフレームのサーフェスで読む。余白 0 のアトラスで UV を −7〜10 にずらしても、隣の絵が見えない（3 つの読み方 × 線形・最近傍）。写しを続けて 2 回取る。MSAA の色の絵は、斜めの縁に中間の色が出て、写しを取った後も残り、1 に戻すと出ない。使えない数は `UnsupportedSampleCount`
 
 ---
 
