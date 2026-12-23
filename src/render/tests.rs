@@ -690,6 +690,53 @@ fn flushed_textures_are_uploaded_before_the_frame_ends() {
     assert_color(pixel(&pixels, 24, 24), [255, 255, 255], "右下");
 }
 
+// ミップマップを作らないテクスチャは、小さくても 1 枚ずつ置き、画像は 1 段。描いた画素は、作る時と同じ（§11 ミップマップを作らないテクスチャ）
+#[test]
+fn textures_without_mipmaps_have_one_level_and_are_drawn_the_same() {
+    use crate::resource::TextureOptions;
+
+    let reversed: Vec<u8> = QUADRANTS.chunks(4).rev().flatten().copied().collect();
+    let mut results = Vec::new();
+
+    for mipmaps in [true, false] {
+        let mut config = test_config();
+        // 2×2 の絵は、いつもならアトラスに入る
+        config.texture_atlas.separate = Some(crate::config::SeparateTextureConfig { min_pixels: 1 << 20, max_size: 256 });
+        let levels = config.texture_atlas.mip_level_count;
+        assert!(levels > 1, "試験の設定はミップマップありのはず");
+        let Some(mut scene) = scene_with(SHADER_TEXTURED, config) else { return };
+        let mut manager = manager_uv(&mut scene);
+        let options = TextureOptions { mipmaps };
+        let first = scene.resources.register_texture_rgba_with(2, 2, &QUADRANTS, options).unwrap();
+        let second = scene.resources.register_texture_bgra_with(2, 2, &to_bgra(&reversed), options).unwrap();
+        let mut sprites = [Vector2f::ZERO, Vector2f::new(32.0, 0.0)].map(|at| textured_square(&scene, at));
+        for (sprite, texture) in sprites.iter_mut().zip([first, second]) {
+            sprite.texture(texture);
+        }
+        let mut draw = |scene: &mut Scene| {
+            let [a, b] = &mut sprites;
+            draw_textured(scene, &mut manager, &mut [a, b])
+        };
+
+        results.push(draw(&mut scene));
+        let atlas = scene.gpu.renderer().atlas();
+        for texture in [first, second] {
+            assert_eq!(atlas.separate_levels(texture.slot()), (!mipmaps).then_some(1));
+        }
+
+        // 中身を替えても、段は増えない
+        scene.resources.update_texture_bgra(first, &to_bgra(&reversed)).unwrap();
+        scene.resources.update_texture_rgba(second, &QUADRANTS).unwrap();
+        results.push(draw(&mut scene));
+        assert_eq!(scene.gpu.renderer().atlas().separate_levels(first.slot()), (!mipmaps).then_some(1));
+    }
+
+    let (with, without) = results.split_at(2);
+    assert!(with == without, "ミップマップを作らないと画素が変わりました");
+    assert_color(pixel(&with[0], 8, 8), [255, 0, 0], "初めの左上");
+    assert_color(pixel(&with[1], 8, 8), [255, 255, 255], "替えた後の左上");
+}
+
 // 1 枚ずつ置いたテクスチャも、アトラスに詰めた時と同じ画素になる（§11 1 枚ずつ置くテクスチャ）
 #[test]
 fn separate_textures_are_drawn_like_atlas_textures() {
