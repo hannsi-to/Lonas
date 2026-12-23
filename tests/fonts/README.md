@@ -6,6 +6,7 @@
 |---|---|---|
 | `Cantarell-Regular.ttf` | Cantarell 0.0.5（crates.io の `sctk-adwaita` 0.10.1 に含まれるもの） | なし |
 | `NotoSansJP-Subset.ttf` | Noto Sans JP（[google/fonts](https://github.com/google/fonts/tree/main/ofl/notosansjp) の `NotoSansJP[wght].ttf`） | fontTools で wght=400 に固定し、テストで使う字だけに絞った（下記） |
+| `overlapping-outlines.txt` | 同じ Noto Sans JP | wght=400 の「f文あ字R」の輪郭だけを文字で書き出した（SVG の path と同じ書き方）。輪郭の重なる字の Sdf / Msdf のテストが使う |
 
 - Cantarell はラテン文字だけを持ち、日本語の字を持たない。Noto Sans JP の部分集合はラテン文字を持たない。フォールバックのテストはこの違いを使う
 - Noto Sans JP の部分集合に含めた字：U+3000〜303F（句読点など）、ひらがな、カタカナ、`！（）？`、テストの文に使う漢字

@@ -7,6 +7,8 @@ pub mod format;
 mod layout;
 #[cfg(feature = "msdf")]
 mod sdf;
+#[cfg(feature = "msdf")]
+mod union;
 pub(crate) mod vector;
 mod write;
 
@@ -64,3 +66,6 @@ mod sdf_tests;
 
 #[cfg(test)]
 mod vertical_tests;
+
+#[cfg(all(test, feature = "msdf"))]
+mod sdf_overlap_tests;
