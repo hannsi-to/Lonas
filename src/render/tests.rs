@@ -654,6 +654,42 @@ fn textured_sprite_and_missing_texture() {
     assert_color(pixel(&pixels, 48, 48), [255, 0, 255], "テクスチャ未指定");
 }
 
+// flush_resources：end_frame を待たずにテクスチャを GPU へ送り、ResourceManager の画像を捨てる。描かれる物は変わらない
+#[test]
+fn flushed_textures_are_uploaded_before_the_frame_ends() {
+    let Some(mut scene) = scene(SHADER_TEXTURED) else { return };
+    let mut manager = manager_uv(&mut scene);
+
+    // 溜まっていない時に呼んでも何もしない
+    scene.gpu.flush_resources(&mut scene.resources);
+
+    let texture = scene.resources.register_texture_rgba(2, 2, &QUADRANTS).unwrap();
+    assert!(scene.resources.holds_texture_data(texture));
+    scene.gpu.flush_resources(&mut scene.resources);
+    scene.gpu.flush_resources(&mut scene.resources);
+    assert!(!scene.resources.holds_texture_data(texture), "送った後は画像を持たない");
+
+    // 送った後の更新・解除も、続けて送れる
+    let gone = scene.resources.register_texture_rgba(1, 1, &[0, 255, 255, 255]).unwrap();
+    scene.gpu.flush_resources(&mut scene.resources);
+    scene.resources.unregister_texture(gone);
+    let reversed: Vec<u8> = QUADRANTS.chunks(4).rev().flatten().copied().collect();
+    scene.resources.update_texture_rgba(texture, &reversed).unwrap();
+    scene.resources.update_texture_rgba(texture, &QUADRANTS).unwrap();
+    assert!(scene.resources.holds_texture_data(texture));
+    scene.gpu.flush_resources(&mut scene.resources);
+    assert!(!scene.resources.holds_texture_data(texture));
+
+    let mut sprite = textured_square(&scene, Vector2f::ZERO);
+    sprite.texture(texture);
+    let pixels = draw_textured(&mut scene, &mut manager, &mut [&mut sprite]);
+
+    assert_color(pixel(&pixels, 8, 8), [255, 0, 0], "左上");
+    assert_color(pixel(&pixels, 24, 8), [0, 255, 0], "右上");
+    assert_color(pixel(&pixels, 8, 24), [0, 0, 255], "左下");
+    assert_color(pixel(&pixels, 24, 24), [255, 255, 255], "右下");
+}
+
 // 1 枚ずつ置いたテクスチャも、アトラスに詰めた時と同じ画素になる（§11 1 枚ずつ置くテクスチャ）
 #[test]
 fn separate_textures_are_drawn_like_atlas_textures() {

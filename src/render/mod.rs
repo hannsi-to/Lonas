@@ -197,6 +197,25 @@ impl Renderer {
         encoder: &mut wgpu::CommandEncoder,
         resources: &mut ResourceManager,
     ) {
+        self.apply_shader_and_texture_changes(device, queue, encoder, resources);
+
+        // グリフ：そのフレームに作った・追い出されていたのに使ったグリフを置く（§13 グリフの番号と、追い出した後）
+        #[cfg(feature = "text")]
+        {
+            let frame = resources.text_frame();
+            self.glyph_atlas.apply(device, queue, resources.bitmap_cache_mut(), frame);
+        }
+    }
+
+    // シェーダーとテクスチャの変更だけを反映する（グリフはフレームの区切りで置くので、ここでは触らない）
+    // end_frame と GpuContext::flush_resources が使う
+    pub(crate) fn apply_shader_and_texture_changes(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        resources: &mut ResourceManager,
+    ) {
         let mut uploads = crate::texture::atlas::Uploads { device, queue, encoder };
 
         for change in resources.take_changes() {
@@ -229,13 +248,6 @@ impl Renderer {
                 }
                 ResourceChange::TextureRemoved(id) => self.atlas.remove(id.slot()),
             }
-        }
-
-        // グリフ：そのフレームに作った・追い出されていたのに使ったグリフを置く（§13 グリフの番号と、追い出した後）
-        #[cfg(feature = "text")]
-        {
-            let frame = resources.text_frame();
-            self.glyph_atlas.apply(device, queue, resources.bitmap_cache_mut(), frame);
         }
     }
 

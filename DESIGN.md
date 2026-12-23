@@ -2733,6 +2733,19 @@ gpu.set_render_scale(surface, 1.0); // 今までどおり、サーフェスに�
   - 却下案：スワップチェーン（サーフェス）を小さく作り、OS に引き伸ばさせる（DirectX 12 の `DXGI_SCALING_STRETCH` など。Vulkan のスワップチェーンはウィンドウの大きさと同じでなければならず、使えない）
   - 却下案：倍率を 1 より大きくもできるようにする（描く画素が増えるだけで、今の用途にない。テクスチャの大きさの上限で失敗し得るようになる）
 
+### 登録した絵をすぐ GPU へ送る
+
+**決定：`GpuContext::flush_resources(&mut resources)` で、溜まっているシェーダー・テクスチャの登録・更新・解除を、`end_frame` を待たずに GPU へ送れるようにする。**`register_texture_*` は画像のバイト列を写して持ち、次の `end_frame` で送って捨てる。大きい絵をたくさん続けて登録すると（壁紙の読み込みなど）、その間は全部の写しを持つ事になる。1 枚ごとに `flush_resources` を呼べば、持つのは 1 枚分で済む
+
+```rust
+let id = resources.register_texture_rgba(width, height, &pixels)?;
+gpu.flush_resources(&mut resources); // 今送る。resources の持つ写しは、ここで捨てる
+```
+
+- **いつ呼んでもよい。**`begin_frame` の前でも後でも、何度でも（溜まっていなければ何もしない）。描かれる物は変わらない
+- 1 回呼ぶごとに 1 回 `submit` する（ミップマップなどの命令を、自分の encoder で送る）。毎フレーム呼ぶ物ではない
+- グリフは送らない（フレームの区切りで置く、§13）
+
 ### 描かないサーフェスの絵を手放す
 
 **決定：`GpuContext::release_surface_targets(surface)` で、サーフェスに描くための絵を手放せるようにする。次にそのサーフェスを `end_frame` に渡した時に、要る分だけ作り直す。**止めた層など、しばらく描かないサーフェスが、画面の大きさ × サンプル数の絵を持ち続けないようにするため（1920×1080・MSAA 4x の色だけで約 32 MB）

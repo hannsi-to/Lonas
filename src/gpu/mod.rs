@@ -407,6 +407,22 @@ impl GpuContext {
         self.surface_mut(surface).release_targets();
     }
 
+    // 溜まっているシェーダー・テクスチャの登録・更新・解除を、end_frame を待たずに今 GPU へ送る（§11 GPU との分担）
+    // ResourceManager が持っている画像のバイト列は、送った後すぐ捨てる。大きい絵をたくさん続けて登録する時に、
+    // 1 枚ごとに呼ぶと、CPU 側に溜まるのは 1 枚分で済む（呼ばなければ、次の end_frame まで全部持つ）
+    // いつ呼んでもよい（begin_frame の前でも後でも、何度でも。溜まっていなければ何もしない）。描かれる物は変わらない
+    // グリフは送らない（フレームの区切りで置く）。1 回呼ぶごとに 1 回 submit する
+    pub fn flush_resources(&mut self, resource_manager: &mut ResourceManager) {
+        if !resource_manager.has_changes() {
+            return;
+        }
+
+        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("Lonas flush resources") });
+
+        self.renderer.apply_shader_and_texture_changes(&self.device, &self.queue, &mut encoder, resource_manager);
+        self.queue.submit([encoder.finish()]);
+    }
+
     // カメラのカット。そのサーフェスの TAA の履歴を無効化する（§11）
     pub fn invalidate_history(&mut self, surface: SurfaceId) {
         self.surface_mut(surface).history_invalidated = true;

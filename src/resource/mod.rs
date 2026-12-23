@@ -507,6 +507,17 @@ impl ResourceManager {
         id.0.owner == self.id
     }
 
+    // GPU へまだ送っていない登録・更新・解除があるか
+    pub(crate) fn has_changes(&self) -> bool {
+        !self.changes.is_empty()
+    }
+
+    // そのテクスチャの、まだ GPU へ送っていない画像のバイト列を持っているか（テスト用）
+    #[cfg(test)]
+    pub(crate) fn holds_texture_data(&self, id: TextureId) -> bool {
+        self.textures.get(id.0).is_some_and(|entry| entry.pending.is_some())
+    }
+
     // 前回から溜まった登録・解除を、起きた順に取り出す
     pub(crate) fn take_changes(&mut self) -> Vec<ResourceChange> {
         std::mem::take(&mut self.changes)
