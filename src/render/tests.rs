@@ -2349,3 +2349,109 @@ fn released_surface_targets_are_recreated_on_the_next_draw() {
     draw(&mut scene, &mut manager, &mut object);
     assert!(scene.gpu.has_surface_targets(scene.surface));
 }
+
+// パスの間だけ持つ MSAA の絵（§11 MSAA の絵をパスの間だけ持つ）でも、描かれる物は変わらない
+// DrawView が 2 つのサーフェスと、DrawView が 2 つのマスクで、画素を全部比べる
+#[test]
+fn transient_msaa_draws_the_same() {
+    let Some(mut scene) = clip_scene() else { return };
+    let msaa = crate::config::AntiAliasing::Msaa { sample_count: 4 };
+    scene.gpu.set_anti_aliasing(scene.surface, msaa).unwrap();
+    let mask = scene.gpu.create_mask_target(scene.surface);
+    let [mut back, mut front, mut mask_a, mut mask_b] = std::array::from_fn(|_| manager_2d(&mut scene));
+    let object = |color, position, masked: bool| {
+        let mut object = square_object_2d(&scene, color, position);
+        object.blend(Blend::Alpha).mask(masked.then_some((mask, false)));
+        object
+    };
+    let mut objects: [Object2D; 4] = [
+        object(Color::new(1.0, 0.0, 0.0, 1.0), Vector2f::new(6.0, 3.0), false),
+        object(Color::new(0.0, 1.0, 0.0, 0.5), Vector2f::new(20.0, 1.0), true),
+        object(Color::WHITE, Vector2f::new(4.0, 8.0), false),
+        object(Color::new(1.0, 1.0, 1.0, 0.5), Vector2f::new(30.0, 12.0), false),
+    ];
+    let transient = wgpu::TextureUsages::TRANSIENT_ATTACHMENT;
+
+    let mut frame = |scene: &mut Scene, clear_color| {
+        scene.gpu.begin_frame();
+        for (object, manager) in objects.iter_mut().zip([&mut back, &mut front, &mut mask_a, &mut mask_b]) {
+            object.begin();
+            // 斜めの辺で、輪郭に半端な画素を作る
+            for (x, y) in [(3.0, 0.0), (30.0, 7.0), (24.0, 31.0), (0.0, 22.0)] {
+                object.vertex(Vertex::new_position_color(x, y, 0.0, 1.0, 1.0, 1.0, 1.0));
+            }
+            object.end(manager);
+        }
+        let views = [DrawView::new(&back), DrawView::new(&front)];
+        let mask_views = [DrawView::new(&mask_a), DrawView::new(&mask_b)];
+        let draw = SurfaceDraw { surface: scene.surface, clear_color, views: &views, masks: &[MaskDraw { target: mask, views: &mask_views }] };
+        scene.gpu.end_frame(&mut scene.resources, &[draw], &mut [&mut back, &mut front, &mut mask_a, &mut mask_b]).unwrap();
+        (scene.gpu.read_pixels(scene.surface), scene.gpu.msaa_usages(scene.surface).unwrap().contains(transient))
+    };
+
+    let (kept, is_transient) = frame(&mut scene, Some(Color::BLACK));
+    assert!(!is_transient, "頼まなければ、今まで通り");
+    assert!(kept.iter().any(|p| p[0] > 200) && kept.iter().any(|p| p[1] > 60), "2 つとも描けている");
+
+    scene.gpu.set_transient_msaa(scene.surface, true);
+    let (merged, is_transient) = frame(&mut scene, Some(Color::BLACK));
+    assert!(is_transient);
+    assert!(kept == merged, "描いた絵が違います");
+
+    // 消さないフレームは、中身を残すため、メモリに持つ
+    assert!(!frame(&mut scene, None).1);
+    let (again, is_transient) = frame(&mut scene, Some(Color::BLACK));
+    assert!(is_transient && again == kept);
+}
+
+// 3D の DrawView は、それぞれの前に深度を消すので、1 つのパスにまとめない
+#[test]
+fn transient_msaa_keeps_separate_passes_for_3d() {
+    let Some(mut scene) = scene(SHADER_3D) else { return };
+    scene.gpu.set_anti_aliasing(scene.surface, crate::config::AntiAliasing::Msaa { sample_count: 4 }).unwrap();
+    scene.gpu.set_transient_msaa(scene.surface, true);
+    let (mut first, mut second) = (manager_3d(&mut scene), manager_3d(&mut scene));
+
+    for count in [1, 2] {
+        scene.gpu.begin_frame();
+        let views = [DrawView::new(&first), DrawView::new(&second)];
+        let draw = SurfaceDraw { surface: scene.surface, clear_color: Some(Color::BLACK), views: &views[..count], masks: &[] };
+        scene.gpu.end_frame(&mut scene.resources, &[draw], &mut [&mut first, &mut second]).unwrap();
+        let usages = scene.gpu.msaa_usages(scene.surface).unwrap();
+        assert_eq!(usages.contains(wgpu::TextureUsages::TRANSIENT_ATTACHMENT), count == 1);
+    }
+}
+
+// 三角形がとても多くても、パスの間だけ持つ絵で描き切れるか。重いので、いつもは動かさない
+// `LONAS_TRIANGLES=8000000 cargo test --release transient_msaa_with_many -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn transient_msaa_with_many_triangles() {
+    let count: usize = std::env::var("LONAS_TRIANGLES").ok().and_then(|n| n.parse().ok()).unwrap_or(2_000_000);
+    let Some(mut scene) = scene(SHADER_2D) else { return };
+    let (width, height) = (2940, 1912);
+    let surface = scene.gpu.add_offscreen(width, height);
+    scene.gpu.set_anti_aliasing(surface, crate::config::AntiAliasing::Msaa { sample_count: 4 }).unwrap();
+    let mut manager = manager_2d(&mut scene);
+    let mut object = Object2D::new(&scene.gpu);
+    object.memory_update_type(MemoryUpdateType::Dynamic).paint_type(PaintType::Fill).shader(scene.shader).cull_mode(CullMode::None);
+    for i in 0..count / 2 {
+        let position = Vector2f::new((i * 7919 % width as usize) as f32, (i * 104_729 % height as usize) as f32);
+        object.add_instance(Instance2D { position, color: Color::new((i % 7) as f32 / 7.0, (i % 5) as f32 / 5.0, 0.5, 1.0), ..Instance2D::default() });
+    }
+    let mut frames = Vec::new();
+
+    for transient in [false, true, true] {
+        scene.gpu.set_transient_msaa(surface, transient);
+        scene.gpu.begin_frame();
+        object.begin();
+        square_2d(&mut object, 9.5);
+        object.end(&mut manager);
+        let views = [DrawView::new(&manager)];
+        scene.gpu.end_frame(&mut scene.resources, &[SurfaceDraw { surface, clear_color: Some(Color::BLACK), views: &views, masks: &[] }], &mut [&mut manager]).unwrap();
+        let begun = std::time::Instant::now();
+        frames.push(scene.gpu.read_pixels(surface));
+        println!("transient={transient}: {:?}, 描けた画素 {}", begun.elapsed(), frames.last().unwrap().iter().filter(|p| p[2] > 50).count());
+    }
+    assert!(frames[0] == frames[1] && frames[0] == frames[2], "描いた絵が違います");
+}
