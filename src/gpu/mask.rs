@@ -36,6 +36,8 @@ pub(crate) struct MaskTextures {
     size: (u32, u32),
     layers: u32,
     sample_count: u32,
+    // MSAA の画像を、描画のパスの間だけ持つか（§11 MSAA の絵をパスの間だけ持つ）
+    pub transient: bool,
     #[cfg_attr(not(test), allow(dead_code))]
     texture: wgpu::Texture,
     // シェーダーが読む配列
@@ -81,7 +83,7 @@ impl SurfaceMasks {
     }
 
     // 画像を用意する。マスクがなければ捨てる
-    pub(crate) fn prepare(&mut self, device: &wgpu::Device, size: (u32, u32), sample_count: u32) -> Option<&MaskTextures> {
+    pub(crate) fn prepare(&mut self, device: &wgpu::Device, size: (u32, u32), sample_count: u32, transient: bool) -> Option<&MaskTextures> {
         if self.used.is_empty() {
             self.textures = None;
             return None;
@@ -89,10 +91,10 @@ impl SurfaceMasks {
 
         let size = (size.0.max(1), size.1.max(1));
         let layers = self.used.len() as u32;
-        let current = self.textures.as_ref().map(|t| (t.size, t.layers, t.sample_count));
+        let current = self.textures.as_ref().map(|t| (t.size, t.layers, t.sample_count, t.transient));
 
-        if current != Some((size, layers, sample_count)) {
-            self.textures = Some(MaskTextures::new(device, size, layers, sample_count));
+        if current != Some((size, layers, sample_count, transient)) {
+            self.textures = Some(MaskTextures::new(device, size, layers, sample_count, transient));
         }
 
         self.textures.as_ref()
@@ -109,7 +111,7 @@ impl SurfaceMasks {
 }
 
 impl MaskTextures {
-    fn new(device: &wgpu::Device, size: (u32, u32), layers: u32, sample_count: u32) -> Self {
+    fn new(device: &wgpu::Device, size: (u32, u32), layers: u32, sample_count: u32, transient: bool) -> Self {
         let extent = wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: layers };
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("Lonas masks"),
@@ -144,13 +146,13 @@ impl MaskTextures {
                     sample_count,
                     dimension: wgpu::TextureDimension::D2,
                     format: MASK_FORMAT,
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                    usage: crate::render::antialiasing::msaa_usage(transient),
                     view_formats: &[],
                 })
                 .create_view(&Default::default())
         });
 
-        Self { size, layers, sample_count, texture, array_view, layer_views, multisampled }
+        Self { size, layers, sample_count, transient, texture, array_view, layer_views, multisampled }
     }
 
     #[cfg(test)]

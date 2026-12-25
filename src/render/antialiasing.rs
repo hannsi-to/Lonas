@@ -41,6 +41,7 @@ pub(crate) struct PassTargets<'a> {
 }
 
 impl FrameTargets {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn ensure(
         targets: &mut Option<FrameTargets>,
         device: &wgpu::Device,
@@ -49,16 +50,23 @@ impl FrameTargets {
         format: wgpu::TextureFormat,
         motion_format: MotionVectorFormat,
         draws_3d: bool,
+        transient: bool,
     ) -> bool {
         let key = (size.0.max(1), size.1.max(1), anti_aliasing, format);
         let (width, height) = (key.0, key.1);
         let samples = sample_count(anti_aliasing);
         let texture = |label, format, samples, usage| create(device, label, width, height, format, samples, usage);
         let attachment = wgpu::TextureUsages::RENDER_ATTACHMENT;
+        let msaa_usage = msaa_usage(transient);
 
         if let Some(targets) = targets.as_mut().filter(|targets| targets.key == key) {
             if draws_3d && targets.depth.is_none() {
                 targets.depth = Some(texture("Lonas depth", DEPTH_FORMAT, samples, attachment));
+            }
+
+            // 持ち方が変わった時は、MSAA の絵だけを作り直す
+            if targets.msaa_color.as_ref().is_some_and(|(texture, _)| texture.usage() != msaa_usage) {
+                targets.msaa_color = Some(texture("Lonas msaa", format, samples, msaa_usage));
             }
 
             return false;
@@ -73,7 +81,7 @@ impl FrameTargets {
             depth: (is_taa || draws_3d).then(|| {
                 texture("Lonas depth", DEPTH_FORMAT, samples, if is_taa { sampled | wgpu::TextureUsages::COPY_SRC } else { attachment })
             }),
-            msaa_color: (samples > 1).then(|| texture("Lonas msaa", format, samples, attachment)),
+            msaa_color: (samples > 1).then(|| texture("Lonas msaa", format, samples, msaa_usage)),
             intermediate: matches!(anti_aliasing, AntiAliasing::Fxaa | AntiAliasing::Taa)
                 .then(|| texture("Lonas intermediate", format, 1, sampled)),
             motion: is_taa.then(|| texture("Lonas motion", motion_texture_format(motion_format), 1, sampled)),
@@ -88,6 +96,12 @@ impl FrameTargets {
         true
     }
 
+    // テスト用：MSAA の絵の使い方
+    #[cfg(test)]
+    pub(crate) fn msaa_usages(&self) -> Option<wgpu::TextureUsages> {
+        self.msaa_color.as_ref().map(|(texture, _)| texture.usage())
+    }
+
     pub(crate) fn pass_targets<'a>(&'a self, surface: &'a wgpu::TextureView) -> PassTargets<'a> {
         match (&self.msaa_color, &self.intermediate) {
             (Some((_, msaa)), _) => PassTargets { color: msaa, resolve: Some(surface), motion: None },
@@ -96,6 +110,15 @@ impl FrameTargets {
             }
             (None, None) => PassTargets { color: surface, resolve: None, motion: None },
         }
+    }
+}
+
+// MSAA の絵の使い方。transient なら、描画のパスの間だけ中身を持つ（§11 MSAA の絵をパスの間だけ持つ）
+pub(crate) fn msaa_usage(transient: bool) -> wgpu::TextureUsages {
+    if transient {
+        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TRANSIENT_ATTACHMENT
+    } else {
+        wgpu::TextureUsages::RENDER_ATTACHMENT
     }
 }
 

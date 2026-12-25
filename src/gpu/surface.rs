@@ -38,6 +38,8 @@ pub(crate) struct SurfaceState {
     targets: Option<FrameTargets>,
     pub anti_aliasing: AntiAliasing,
     pending_anti_aliasing: Option<AntiAliasing>,
+    // MSAA の絵を、描画のパスの間だけ持つか（§11 MSAA の絵をパスの間だけ持つ）
+    pub transient_msaa: bool,
     // TAA の履歴を捨てるか（§11 カメラのカット）。TAA は段階 8 で使う
     pub history_invalidated: bool,
     // このサーフェスのマスク（§10 切り取り）
@@ -121,6 +123,7 @@ impl SurfaceState {
             targets: None,
             anti_aliasing,
             pending_anti_aliasing: None,
+            transient_msaa: false,
             history_invalidated: true,
             masks: Default::default(),
             render_scale: 1.0,
@@ -264,7 +267,7 @@ impl SurfaceState {
 
     // 描画先の大きさ・アンチエイリアスの方式に合わせて、深度バッファなどを用意する。作り直したら true（TAA の履歴がない）
     // 倍率が 1 でなければ、描く絵の大きさで作り、小さい絵も用意する（§11 描く解像度）
-    pub(crate) fn prepare_targets(&mut self, device: &wgpu::Device, motion_format: MotionVectorFormat, draws_3d: bool) -> bool {
+    pub(crate) fn prepare_targets(&mut self, device: &wgpu::Device, motion_format: MotionVectorFormat, draws_3d: bool, transient: bool) -> bool {
         let format = self.format();
         let size = scale_size(self.current_size, self.render_scale);
 
@@ -278,7 +281,7 @@ impl SurfaceState {
             }
         }
 
-        FrameTargets::ensure(&mut self.targets, device, size, self.anti_aliasing, format, motion_format, draws_3d)
+        FrameTargets::ensure(&mut self.targets, device, size, self.anti_aliasing, format, motion_format, draws_3d, transient)
     }
 
     // 描くための絵（深度・アンチエイリアスの描画先・小さい絵・マスクの絵）を手放す。次に描く時に prepare_targets・masks.prepare が作り直す
@@ -292,6 +295,12 @@ impl SurfaceState {
     #[cfg(test)]
     pub(crate) fn has_targets(&self) -> bool {
         self.targets.is_some() || self.scaled.is_some() || self.masks.textures().is_some()
+    }
+
+    // テストで、MSAA の絵の使い方
+    #[cfg(test)]
+    pub(crate) fn msaa_usages(&self) -> Option<wgpu::TextureUsages> {
+        self.targets.as_ref().and_then(FrameTargets::msaa_usages)
     }
 
     // テストで、小さい絵の大きさ（倍率が 1 なら None）

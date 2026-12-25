@@ -396,6 +396,21 @@ impl GpuContext {
         self.surface(surface).render_scale()
     }
 
+    // MSAA の絵（マスクの物も）を、描画のパスの間だけ持つか（§11 MSAA の絵をパスの間だけ持つ）。最初は false
+    // true なら、対応する GPU（Apple シリコンなど）では MSAA の絵がメモリを使わない。描かれる物は変わらない。次の end_frame から効く
+    // clear_color が None のフレームと、3D を含む DrawView が 2 つ以上のフレームでは、今まで通りメモリに持つ
+    // true の間に消したフレームの MSAA の絵は残らないため、その後に clear_color を None にしても、前に描いた物には重ならない
+    // 別の GpuContext の・削除済みの SurfaceId は panic
+    pub fn set_transient_msaa(&mut self, surface: SurfaceId, transient: bool) {
+        self.surface_mut(surface).transient_msaa = transient;
+    }
+
+    // テストで、サーフェスの MSAA の絵の使い方
+    #[cfg(test)]
+    pub(crate) fn msaa_usages(&self, surface: SurfaceId) -> Option<wgpu::TextureUsages> {
+        self.surface(surface).msaa_usages()
+    }
+
     // サーフェスに描くための絵を手放す（§11 描かないサーフェスの絵を手放す）
     // 手放すのは、MSAA の絵・深度・後処理の中間の絵・TAA の履歴と動きのベクトル・描く解像度の小さい絵・マスクの絵
     // 止めた層など、しばらく描かないサーフェスで呼ぶ。次にそのサーフェスを end_frame に渡した時に、要る分だけ作り直す
@@ -648,7 +663,7 @@ impl GpuContext {
             // TAA はフレームごとにカメラを 1 ピクセル未満ずらす（§11 TAA で必要になるもの）
             let jitter = if anti_aliasing == AntiAliasing::Taa { render::antialiasing::jitter(frame) } else { Vector2f::ZERO };
 
-            surface.masks.prepare(&self.device, target_size, sample_count);
+            surface.masks.prepare(&self.device, target_size, sample_count, surface.transient_msaa);
 
             let surface = self.surfaces.get(draw.surface.0).expect("end_frame の最初に確かめた");
             let mask_layers = surface.masks.layers();
@@ -788,7 +803,10 @@ impl GpuContext {
             if let Some(textures) = surface.masks.textures() {
                 for (layer, layer_view) in textures.layer_views.iter().enumerate() {
                     let draws = per_mask.get(&(layer as u32));
-                    let pass_count = draws.map_or(1, |(views, _)| views.len().max(1));
+                    let view_count = draws.map_or(0, |(views, _)| views.len());
+                    // パスの間だけ持つ絵は、次のパスへ残らない。全部の DrawView を 1 つのパスで描く
+                    let merged = textures.transient && textures.multisampled.is_some();
+                    let pass_count = if merged { 1 } else { view_count.max(1) };
 
                     for index in 0..pass_count {
                         // MSAA の絵をレイヤーへまとめるのは、そのレイヤーの最後のパスだけ（途中でまとめても、次のパスが上書きする）
@@ -803,7 +821,7 @@ impl GpuContext {
                                 view,
                                 depth_slice: None,
                                 resolve_target,
-                                ops: wgpu::Operations { load, store: wgpu::StoreOp::Store },
+                                ops: wgpu::Operations { load, store: if merged { wgpu::StoreOp::Discard } else { wgpu::StoreOp::Store } },
                             })],
                             depth_stencil_attachment: None,
                             timestamp_writes: None,
@@ -811,17 +829,26 @@ impl GpuContext {
                             multiview_mask: None,
                         });
 
-                        if let Some((views, prepared)) = draws
-                            && let (Some(view), Some(Some(prepared))) = (views.get(index), prepared.get(index))
-                        {
-                            let manager = draw_managers[index_of[&view.manager]].core();
-                            self.renderer.draw(&mut pass, &self.heap, manager, prepared);
+                        let range = if merged { 0..view_count } else { index..(index + 1).min(view_count) };
+
+                        if let Some((views, prepared)) = draws {
+                            for (view, prepared) in views[range.clone()].iter().zip(&prepared[range]) {
+                                let Some(prepared) = prepared else { continue };
+                                let manager = draw_managers[index_of[&view.manager]].core();
+                                self.renderer.draw(&mut pass, &self.heap, manager, prepared);
+                            }
                         }
                     }
                 }
             }
             let draws_3d = draw.views.iter().any(|view| draw_managers[index_of[&view.manager]].core_ref().dimension == Dimension::Three);
-            let recreated = surface.prepare_targets(&self.device, motion_format, draws_3d);
+            // MSAA の絵をパスの間だけ持てるのは、消してから 1 つのパスで描き切れる時だけ（§11 MSAA の絵をパスの間だけ持つ）
+            // 3D は DrawView ごとに深度を消すため、ほかの DrawView と 1 つのパスにできない
+            let transient = surface.transient_msaa
+                && render::antialiasing::sample_count(surface.anti_aliasing) > 1
+                && draw.clear_color.is_some()
+                && (!draws_3d || draw.views.len() == 1);
+            let recreated = surface.prepare_targets(&self.device, motion_format, draws_3d, transient);
             let history_valid = !recreated && !surface.history_invalidated;
             let format = surface.format();
             // 倍率が 1 でなければ、サーフェスでなく小さい絵に描き、最後に引き伸ばす（§11 描く解像度）
@@ -833,7 +860,8 @@ impl GpuContext {
             let mut motion_load = wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT);
 
             // DrawView ごとに描画のパスを分ける。3D は各 DrawManager3D の最初に深度をクリアする（§10）
-            let pass_count = draw.views.len().max(1);
+            // MSAA の絵をパスの間だけ持つ時は、全部の DrawView を 1 つのパスで描く
+            let pass_count = if transient { 1 } else { draw.views.len().max(1) };
 
             for index in 0..pass_count {
                 let manager = draw.views.get(index).map(|view| draw_managers[index_of[&view.manager]].core());
@@ -854,7 +882,7 @@ impl GpuContext {
                     view: pass_targets.color,
                     depth_slice: None,
                     resolve_target,
-                    ops: wgpu::Operations { load: color_load, store: wgpu::StoreOp::Store },
+                    ops: wgpu::Operations { load: color_load, store: if transient { wgpu::StoreOp::Discard } else { wgpu::StoreOp::Store } },
                 })];
 
                 // TAA：動きのベクトル。書かないシェーダーの部分は 0（動いていない）
@@ -882,6 +910,14 @@ impl GpuContext {
 
                 if let (Some(manager), Some(Some(prepared))) = (manager, per_surface.get(index)) {
                     self.renderer.draw(&mut pass, &self.heap, manager, prepared);
+                }
+
+                // 1 つのパスにまとめた時の、2 つ目からの DrawView
+                if transient {
+                    for (view, prepared) in draw.views.iter().zip(per_surface).skip(1) {
+                        let Some(prepared) = prepared else { continue };
+                        self.renderer.draw(&mut pass, &self.heap, draw_managers[index_of[&view.manager]].core(), prepared);
+                    }
                 }
             }
 
