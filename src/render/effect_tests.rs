@@ -387,6 +387,92 @@ fn unsupported_reads_are_transparent() {
     assert_near(at(&surface, SURFACE_SIZE, 40, 8), [0, 0, 0], "消した色の絵");
 }
 
+// 3 枚の色の絵を順に写す。1 枚目と 3 枚目は同じテクスチャでも、結果は使い回さない時と同じ
+#[test]
+fn shared_color_targets_draw_the_same_picture() {
+    for shared in [false, true] {
+        let Some(mut scene) = scene(sample_config()) else { return };
+        let solid = shader(&mut scene, SOLID);
+        let swap = shader(&mut scene, SWAP);
+        let copy = shader(&mut scene, COPY);
+        let targets = [0; 3].map(|_| scene.gpu.create_color_target(8, 8));
+        let mut objects = [solid, swap, swap].map(|shader| object(&scene, shader));
+        for (at, object) in objects.iter_mut().enumerate() {
+            object.target(Some(targets[at]));
+            if at > 0 {
+                object.bind_texture(0, Some(TextureBinding::new(targets[at - 1])));
+            }
+        }
+        let mut on_surface = object(&scene, copy);
+        on_surface.bind_texture(0, Some(TextureBinding::new(targets[2])));
+
+        // 途中のフレームで使い回し始め、最後のフレームでやめる
+        for frame in 0..4 {
+            if shared && frame == 1 {
+                scene.gpu.share_color_target(targets[2], targets[0]);
+                assert!(scene.gpu.color_targets_share(targets[0], targets[2]));
+                assert!(!scene.gpu.color_targets_share(targets[0], targets[1]));
+            }
+            if shared && frame == 3 {
+                scene.gpu.unshare_color_target(targets[2]);
+                assert!(!scene.gpu.color_targets_share(targets[0], targets[2]));
+            }
+
+            scene.gpu.begin_frame();
+            for object in &mut objects {
+                quad(object, &mut scene.manager, [0.0, 0.0, 8.0, 8.0], [0.0, 0.0, 1.0, 1.0], [1.0, 0.0, 0.0, 1.0]);
+            }
+            quad(&mut on_surface, &mut scene.manager, [0.0, 0.0, 64.0, 64.0], [0.0, 0.0, 1.0, 1.0], [1.0; 4]);
+
+            let views = [DrawView::new(&scene.manager)];
+            scene
+                .gpu
+                .end_frame_with_color_targets(
+                    &mut scene.resources,
+                    &targets.map(|target| color_draw(target, &views)),
+                    &[SurfaceDraw { surface: scene.surface, clear_color: Some(Color::BLACK), views: &views, masks: &[] }],
+                    &mut [&mut scene.manager],
+                )
+                .unwrap();
+
+            assert_near(at(&scene.gpu.read_pixels(scene.surface), SURFACE_SIZE, 32, 32), [255, 0, 0], &format!("使い回し {shared}・フレーム {frame}"));
+            assert_near(scene.gpu.read_color_target(targets[1])[0], [0, 255, 0], "間の絵");
+        }
+
+        // 元の絵を消しても、使い続けられる
+        if shared {
+            scene.gpu.share_color_target(targets[2], targets[0]);
+            scene.gpu.remove_color_target(targets[0]);
+            assert_eq!(scene.gpu.read_color_target(targets[2]).len(), 64);
+        }
+    }
+}
+
+// 描いている色の絵と同じテクスチャの絵は、読めない（透明な黒を読む）
+#[test]
+fn shared_color_target_is_not_read_while_drawn() {
+    let Some(mut scene) = scene(sample_config()) else { return };
+    let copy = shader(&mut scene, COPY);
+    let targets = [0; 2].map(|_| scene.gpu.create_color_target(8, 8));
+    scene.gpu.share_color_target(targets[1], targets[0]);
+    let mut reader = object(&scene, copy);
+    reader.target(Some(targets[1])).bind_texture(0, Some(TextureBinding::new(targets[0])));
+
+    scene.gpu.begin_frame();
+    quad(&mut reader, &mut scene.manager, [0.0, 0.0, 8.0, 8.0], [0.0, 0.0, 1.0, 1.0], [1.0; 4]);
+    let views = [DrawView::new(&scene.manager)];
+    let draws = [ColorTargetDraw { target: targets[1], clear_color: Some(Color::rgb(1.0, 0.0, 0.0)), views: &views }];
+    scene.gpu.end_frame_with_color_targets(&mut scene.resources, &draws, &[], &mut [&mut scene.manager]).unwrap();
+}
+
+#[test]
+#[should_panic(expected = "大きさが同じ")]
+fn sharing_needs_the_same_size() {
+    let Some(mut scene) = scene(sample_config()) else { panic!("大きさが同じ（GPU がないため飛ばす）") };
+    let (one, other) = (scene.gpu.create_color_target(8, 8), scene.gpu.create_color_target(8, 9));
+    scene.gpu.share_color_target(one, other);
+}
+
 #[test]
 #[should_panic(expected = "同じ色の絵")]
 fn same_color_target_twice_panics() {

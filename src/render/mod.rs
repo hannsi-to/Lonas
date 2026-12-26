@@ -797,7 +797,10 @@ impl Renderer {
                     return None;
                 };
 
-                if color_destination == Some(id) {
+                // 同じテクスチャを使う色の絵（share_color_target）も、描きながらは読めない
+                let drawing = color_destination.and_then(|drawing| effects.color_targets.get(drawing.0));
+
+                if drawing.is_some_and(|drawing| drawing.texture == entry.texture) {
                     if self.warned_texture.insert((object, "self")) {
                         log::warn!("bind_texture で、描いている色の絵を読もうとしました。透明な黒を読みます（backdrop を使う）");
                     }
