@@ -21,7 +21,8 @@ use crate::text::bitmap::{BitmapCache, BitmapGlyph, BitmapKey, DistanceSettings,
 use crate::text::vector::{GlyphShape, ShapeKey, VectorCache, tessellate_glyph};
 #[cfg(feature = "text")]
 use crate::text::{FontAxis, FontData, FontVariation, TextConfig};
-pub(crate) use texture::{TextureContents, TextureData};
+pub use texture::{CompressedFormat, CompressedImage};
+pub(crate) use texture::{CompressedData, TextureContents, TextureData};
 
 // ResourceManager ごとの識別子。別の ResourceManager の ID を見分ける（§11 ID）
 static NEXT_RESOURCE_MANAGER_ID: AtomicU32 = AtomicU32::new(0);
@@ -91,6 +92,8 @@ struct TextureEntry {
     height: u32,
     // 登録の時に決めたアトラス上の場所（§11 容量を超えた場合）
     placement: Placement,
+    // 圧縮したままのテクスチャ（中身を替えられない）
+    compressed: bool,
 }
 
 pub struct ResourceManager {
@@ -206,6 +209,24 @@ impl ResourceManager {
         self.insert_texture(TextureData::from_external(frame))
     }
 
+    // ブロック圧縮（BC1・BC2・BC3・BC7）の絵を、解かずに GPU に置く（§11 圧縮したままのテクスチャ）。メモリは RGBA の 1/8（BC1）か 1/4
+    // 使えるのは GpuContext::supports_compressed_textures が true の時だけ（false の GPU では、end_frame か flush_textures で panic）
+    // いつも 1 枚ずつ置く。ミップマップは渡した段だけで、Lonas は作らない。中身は後から替えられない（update_* は Err）
+    // sheet の大きさ・段の数・バイト列の長さが合わなければ panic（誤用）。大きすぎれば Err(TextureTooLarge)
+    pub fn register_texture_compressed(&mut self, image: CompressedImage<'_>) -> Result<TextureId, LonasError> {
+        let max = self.texture_atlas.separate.map_or(self.texture_atlas.size, |separate| separate.max_size);
+        let (sheet_width, sheet_height) = (image.sheet_width, image.sheet_height);
+
+        if sheet_width > max || sheet_height > max {
+            return Err(LonasError::TextureTooLarge { width: sheet_width, height: sheet_height, max });
+        }
+
+        let data = TextureData::from_compressed(image);
+        let placement = Placement::whole(data.width, data.height, sheet_width, sheet_height);
+
+        Ok(self.add_texture_entry(data, placement))
+    }
+
     // register_texture_rgba に、テクスチャごとの選び方を付けたもの（§11 ミップマップを作らないテクスチャ）
     // mipmaps が false なら、大きさによらず 1 枚ずつ置き、ミップマップを作らない（中身を替えた時も作り直さない）
     // TextureAtlasConfig::separate が None の時・1 枚ずつ置ける大きさを超える時は、選び方によらず register_texture_rgba と同じ
@@ -226,7 +247,7 @@ impl ResourceManager {
     // 同じ大きさのまま中身だけを替える（RGBA 各 8 ビット、sRGB の値）。アトラス上の場所・TextureId は変わらない
     // バイト列の長さが登録した大きさ（幅 × 高さ × 4）と合わなければ Err で、何も変えない。反映は次の end_frame（§11 画像の形式）
     pub fn update_texture_rgba(&mut self, id: TextureId, bytes: &[u8]) -> Result<(), LonasError> {
-        let (width, height) = self.replaced_size(id);
+        let (width, height) = self.replaced_size(id)?;
         Self::check_bytes(width, height, bytes)?;
         self.replace_texture(id, TextureData::from_rgba(width, height, bytes.to_vec()));
 
@@ -235,7 +256,7 @@ impl ResourceManager {
 
     // update_texture_rgba の BGRA 版。どの register_* で登録した TextureId でもよい
     pub fn update_texture_bgra(&mut self, id: TextureId, bytes: &[u8]) -> Result<(), LonasError> {
-        let (width, height) = self.replaced_size(id);
+        let (width, height) = self.replaced_size(id)?;
         Self::check_bytes(width, height, bytes)?;
         self.replace_texture(id, TextureData::from_bgra(width, height, bytes.to_vec()));
 
@@ -245,7 +266,7 @@ impl ResourceManager {
     // 外の GPU の絵で中身を替える。絵の大きさが登録した大きさと違えば Err(ExternalTextureSizeMismatch) で、何も変えない
     // どの register_* で登録した TextureId でもよい。前に渡した絵は、ここで手放す（§11 外の GPU の絵）
     pub fn update_external_texture(&mut self, id: TextureId, frame: ExternalFrame) -> Result<(), LonasError> {
-        let (width, height) = self.replaced_size(id);
+        let (width, height) = self.replaced_size(id)?;
         let (frame_width, frame_height) = frame.size();
 
         if (frame_width, frame_height) != (width, height) {
@@ -266,11 +287,16 @@ impl ResourceManager {
     }
 
     // 中身を替える TextureId の大きさ。解除済みの ID・別の ResourceManager の ID は panic（誤用）
-    fn replaced_size(&self, id: TextureId) -> (u32, u32) {
+    // 圧縮したテクスチャは替えられないので Err（§11 圧縮したままのテクスチャ）
+    fn replaced_size(&self, id: TextureId) -> Result<(u32, u32), LonasError> {
         self.check_owner(id.0, "TextureId");
         let entry = self.textures.get(id.0).expect("登録解除済みの TextureId の中身を替えようとしました");
 
-        (entry.width, entry.height)
+        if entry.compressed {
+            return Err(LonasError::CompressedTextureUpdate);
+        }
+
+        Ok((entry.width, entry.height))
     }
 
     fn replace_texture(&mut self, id: TextureId, data: TextureData) {
@@ -575,11 +601,17 @@ impl ResourceManager {
             Some(placement) => placement,
             None => self.place_texture(width, height)?,
         };
-        let id = TextureId(self.textures.insert(TextureEntry { pending: Some(data), width, height, placement }));
+
+        Ok(self.add_texture_entry(data, placement))
+    }
+
+    fn add_texture_entry(&mut self, data: TextureData, placement: Placement) -> TextureId {
+        let (width, height) = (data.width, data.height);
+        let id = TextureId(self.textures.insert(TextureEntry { compressed: matches!(data.contents, TextureContents::Compressed(_)), pending: Some(data), width, height, placement }));
 
         self.changes.push(ResourceChange::TextureAdded(id));
 
-        Ok(id)
+        id
     }
 
     // ミップマップを作らないテクスチャの場所。大きさによらず 1 枚ずつ置く（アトラスのレイヤーは、段数を絵ごとに変えられない）

@@ -2089,6 +2089,30 @@ let texture_id: TextureId = resource_manager.register_texture_bgra_with(width, h
 - 却下案：`TextureAtlasConfig::mip_level_count` を 1 にする。全部のテクスチャのミップマップが無くなる
 - 却下案：3 段を 1 回のパスで作る。パスは 3 回から 1 回になるが、0 にはならず、シェーダーの書き直しが要る
 
+#### 圧縮したままのテクスチャ
+
+**決定：`register_texture_compressed` で、ブロック圧縮（BC1・BC2・BC3・BC7）の絵を、解かずに GPU に置けるようにする。**（Aevon の scene の壁紙のメモリ。絵の多くは DXT で入っていて、RGBA に解いて置くと 4〜8 倍になっていた）
+
+```rust
+if gpu.supports_compressed_textures() {
+    let texture_id = resource_manager.register_texture_compressed(CompressedImage {
+        format: CompressedFormat::Bc3,
+        width, height,                // 見せる大きさ
+        sheet_width, sheet_height,    // 箱の並びの大きさ（4 の倍数）。絵はこの左上
+        levels: &[&level0, &level1],  // 大きい順のミップマップ
+    })?;
+}
+```
+
+- 使えるかは GPU による（`TEXTURE_COMPRESSION_BC`。あれば頼む機能で、必須にしない）。使えない GPU では、使う側が解いて `register_texture_rgba` を呼ぶ。確かめずに登録すると `end_frame`・`flush_resources` で panic（誤用）
+- 使う側は変わらない。`TextureId`・`texture()`・`bind_texture` はそのまま使え、シェーダーも書き直さない。色は RGBA と同じく sRGB の値
+- **大きさによらず 1 枚ずつ置く**（§11 1 枚ずつ置くテクスチャ）。アトラスのレイヤーとは形式が違うため。`TextureAtlasConfig::separate` が `None` でも使える（大きさの上限は `max_size`、`None` なら `size`）
+- **ミップマップは、渡した段だけを使う。**圧縮の形式は描画で書けず、Lonas は作れない。段が 1 つなら、小さく描くと粗く見える事がある
+- **余白は付けない。**`sheet` の、見せる大きさの外にある画素は、`lonas_sample` の仲間では読まれない（端の画素の中心より外を読まない）。`texture()` の絵を自分で読むシェーダーでは、右と下の端で、隣の画素が半分まで混ざる。下の段では、端の画素に外の画素が混ざっている事がある。気になる時は、外を端の画素と同じにしておく
+- 中身は替えられない（`update_*` は `Err(CompressedTextureUpdate)`）。登録し直す
+- 大きさ・段の数・バイト列の長さが合わなければ panic（`register_texture_rgba` と同じ、誤用）
+- 却下案：GPU で圧縮し直してミップマップを作る。圧縮のシェーダーが要り、画質も落ちる
+
 #### TextureAtlasConfig
 
 ```rust

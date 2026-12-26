@@ -791,6 +791,116 @@ fn separate_textures_are_drawn_like_atlas_textures() {
     assert_color(pixel(&packed[2], 8, 8), [255, 255, 0], "番号を使い直した絵");
 }
 
+// 1 色だけの BC1 の箱（565 の色。透明なし）
+fn bc1_block(color: u16) -> [u8; 8] {
+    let [low, high] = color.to_le_bytes();
+    // 番号は全部 0 で、1 つ目の色を指す
+    [low, high, 0, 0, 0, 0, 0, 0]
+}
+
+const BC1_RED: u16 = 0xF800;
+const BC1_GREEN: u16 = 0x07E0;
+const BC1_BLUE: u16 = 0x001F;
+const BC1_WHITE: u16 = 0xFFFF;
+const BC1_CYAN: u16 = 0x07FF;
+
+// 圧縮したままの絵が、解いてから登録した絵と同じ画素で描けるか。見せる大きさの外（箱の並びの余り）は描かれないか
+#[test]
+fn compressed_texture_is_drawn_like_raw_pixels() {
+    use crate::resource::{CompressedFormat, CompressedImage};
+    // separate の有無によらず使える
+    for separate in [None, Some(crate::config::SeparateTextureConfig { min_pixels: 1 << 20, max_size: 256 })] {
+        let mut config = test_config();
+        config.texture_atlas.separate = separate;
+        let Some(mut scene) = scene_with(SHADER_TEXTURED, config) else { return };
+        if !scene.gpu.supports_compressed_textures() {
+            eprintln!("BC の圧縮がない GPU なので飛ばします");
+            return;
+        }
+        let mut manager = manager_uv(&mut scene);
+        // 8×8 の 4 色（箱 2×2）の右と下に、見せない水色の箱を足した 12×12
+        let blocks = [BC1_RED, BC1_GREEN, BC1_CYAN, BC1_BLUE, BC1_WHITE, BC1_CYAN, BC1_CYAN, BC1_CYAN, BC1_CYAN].map(bc1_block).concat();
+        let image = CompressedImage { format: CompressedFormat::Bc1, width: 8, height: 8, sheet_width: 12, sheet_height: 12, levels: &[&blocks] };
+        let packed = scene.resources.register_texture_compressed(image).unwrap();
+        let raw: Vec<u8> = (0..64).flat_map(|i| QUADRANTS[(i / 8 / 4 * 2 + i % 8 / 4) * 4..][..4].to_vec()).collect();
+        let raw = scene.resources.register_texture_rgba(8, 8, &raw).unwrap();
+        assert_eq!(scene.resources.texture_size(packed), (8, 8));
+
+        let mut results = [packed, raw].map(|texture| {
+            let mut sprite = textured_square(&scene, Vector2f::ZERO);
+            sprite.texture(texture);
+            draw_textured(&mut scene, &mut manager, &mut [&mut sprite])
+        });
+        assert_color(pixel(&results[0], 8, 8), [255, 0, 0], "左上");
+        assert_color(pixel(&results[0], 31, 31), [255, 255, 255], "右下の端");
+        let [packed_pixels, raw_pixels] = &mut results;
+        assert!(packed_pixels == raw_pixels, "圧縮した絵の画素が違います");
+
+        // 中身は替えられない。解除したら画像を手放す
+        assert!(matches!(scene.resources.update_texture_rgba(packed, &[0; 256]), Err(crate::error::LonasError::CompressedTextureUpdate)));
+        assert!(scene.gpu.renderer().atlas().separate_view(packed.slot()).is_some());
+        scene.resources.unregister_texture(packed);
+        scene.gpu.flush_resources(&mut scene.resources);
+        assert!(scene.gpu.renderer().atlas().separate_view(packed.slot()).is_none());
+
+        // 大きすぎる物は Err
+        let max = separate.map_or(scene.gpu.config().texture_atlas.size, |separate| separate.max_size);
+        let large = CompressedImage { sheet_width: max + 4, ..image };
+        assert!(matches!(scene.resources.register_texture_compressed(large), Err(crate::error::LonasError::TextureTooLarge { .. })));
+    }
+}
+
+// 小さく描いた時は、渡したミップマップの段を読む。どの形式でも、1 色の箱を置ける
+#[test]
+fn compressed_texture_uses_given_mipmaps_and_every_format() {
+    use crate::resource::{CompressedFormat, CompressedImage};
+    // 段を GPU に選ばせる
+    let shader = SHADER_TEXTURED.replace("textureSampleLevel(", "textureSample(").replace("t.layer, 0.0)", "t.layer)");
+    let mut config = test_config();
+    config.texture_atlas.filter = crate::config::FilterMode::Linear;
+    config.texture_atlas.mip_level_count = 4;
+    let Some(mut scene) = scene_with(&shader, config) else { return };
+    if !scene.gpu.supports_compressed_textures() {
+        return;
+    }
+    let mut manager = manager_uv(&mut scene);
+    // 128×128 を 32×32 に描く：2 段目（32×32）を読む。段ごとに色を変えておく
+    let sheet = 128u32;
+    let level = |level: u32, color| bc1_block(color).repeat((sheet >> level).div_ceil(4).pow(2) as usize);
+    let levels = [level(0, BC1_RED), level(1, BC1_GREEN), level(2, BC1_BLUE), level(3, BC1_WHITE)];
+    let levels: Vec<&[u8]> = levels.iter().map(Vec::as_slice).collect();
+    let image = CompressedImage { format: CompressedFormat::Bc1, width: sheet, height: sheet, sheet_width: sheet, sheet_height: sheet, levels: &levels };
+    let texture = scene.resources.register_texture_compressed(image).unwrap();
+    let mut sprite = textured_square(&scene, Vector2f::ZERO);
+    sprite.texture(texture);
+    let pixels = draw_textured(&mut scene, &mut manager, &mut [&mut sprite]);
+    assert_color(pixel(&pixels, 16, 16), [0, 0, 255], "2 段目");
+    assert_eq!(scene.gpu.renderer().atlas().separate_levels(texture.slot()), Some(4));
+
+    // BC2・BC3 は、不透明の 8 バイトの後に BC1 と同じ色の 8 バイト。BC7 は、mode 5 の 1 色（7 ビットの色・8 ビットの透明）
+    let red = bc1_block(BC1_RED);
+    let bc2 = [[0xFF; 8], red].concat();
+    let bc3 = [[0xFF, 0xFF, 0, 0, 0, 0, 0, 0], red].concat();
+    // mode 5：初めの 6 ビットが 100000（下の桁から）、回転 2 ビット、R0 R1 G0 G1 B0 B1（7 ビットずつ）、A0 A1（8 ビットずつ）
+    let bc7 = ((1u128 << 5) | (0x7F << 8) | (0x7F << 15) | (0xFFFF << 50)).to_le_bytes().to_vec();
+    for (format, block) in [(CompressedFormat::Bc2, bc2), (CompressedFormat::Bc3, bc3), (CompressedFormat::Bc7, bc7)] {
+        let image = CompressedImage { format, width: 4, height: 4, sheet_width: 4, sheet_height: 4, levels: &[&block] };
+        let texture = scene.resources.register_texture_compressed(image).unwrap();
+        sprite.texture(texture);
+        let pixels = draw_textured(&mut scene, &mut manager, &mut [&mut sprite]);
+        assert_color(pixel(&pixels, 16, 16), [255, 0, 0], &format!("{format:?}"));
+    }
+}
+
+#[test]
+#[should_panic(expected = "4 の倍数")]
+fn compressed_texture_sheet_must_be_whole_blocks() {
+    use crate::resource::{CompressedFormat, CompressedImage};
+    let mut resources = ResourceManager::new(resource_config());
+    let block = bc1_block(BC1_RED);
+    let _ = resources.register_texture_compressed(CompressedImage { format: CompressedFormat::Bc1, width: 3, height: 3, sheet_width: 3, sheet_height: 4, levels: &[&block] });
+}
+
 // update_texture_rgba：同じ場所に新しい中身を書き、次の end_frame から新しい中身で描く
 #[test]
 fn updated_texture_is_drawn_with_new_contents() {

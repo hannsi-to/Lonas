@@ -18,7 +18,7 @@ pub use crate::object::{
     AddressMode, Dash, InstanceId, JointType, MAX_CLIP_ROUNDED, MAX_TEXTURE_BINDINGS, Object2D, Object3D, ObjectId, PaintType, TextureBinding,
     TextureSource,
 };
-pub use crate::resource::{ResourceConfig, ResourceManager, ShaderId, TextureId, TextureOptions};
+pub use crate::resource::{CompressedFormat, CompressedImage, ResourceConfig, ResourceManager, ShaderId, TextureId, TextureOptions};
 #[cfg(feature = "text")]
 pub use crate::resource::FontId;
 #[cfg(feature = "text")]

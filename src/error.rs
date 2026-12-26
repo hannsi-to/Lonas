@@ -34,6 +34,8 @@ pub enum LonasError {
     TextureSizeMismatch { width: u32, height: u32, len: usize },
     // update_external_texture の絵の大きさが、登録した大きさと違う
     ExternalTextureSizeMismatch { width: u32, height: u32, frame_width: u32, frame_height: u32 },
+    // 圧縮したテクスチャ（register_texture_compressed）の中身は替えられない（§11 圧縮したままのテクスチャ）
+    CompressedTextureUpdate,
     // 画像が余白を含めてアトラスの 1 レイヤー（size × size）に収まらない（§11 容量を超えた場合）
     TextureTooLarge { width: u32, height: u32, max: u32 },
     // アトラスが max_layers まで満ちていて、画像を置く場所がない（§11 容量を超えた場合）
@@ -74,6 +76,7 @@ impl fmt::Display for LonasError {
                 f,
                 "外の GPU の絵の大きさ（{frame_width}×{frame_height}）が、登録したテクスチャの大きさ（{width}×{height}）と違います",
             ),
+            LonasError::CompressedTextureUpdate => write!(f, "圧縮したテクスチャの中身は替えられません。登録し直してください"),
             LonasError::TextureTooLarge { width, height, max } => {
                 write!(f, "テクスチャ（{width}×{height}）が、余白を含めてアトラスの 1 レイヤー（{max}×{max}）に収まりません")
             }

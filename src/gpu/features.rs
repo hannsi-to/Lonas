@@ -7,7 +7,8 @@ use wgpu::{DownlevelFlags, Features};
 pub(crate) const REQUIRED_FEATURES: Features = Features::INDIRECT_FIRST_INSTANCE;
 
 // あれば頼む機能。無くても描き方は変わらない（MSAA で選べるサンプル数が 1 と 4 だけになる、§11 アンチエイリアス）
-const OPTIONAL_FEATURES: Features = Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES;
+// BC の圧縮は、無ければ register_texture_compressed が使えないだけ（GpuContext::supports_compressed_textures、§11 圧縮したままのテクスチャ）
+const OPTIONAL_FEATURES: Features = Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES.union(Features::TEXTURE_COMPRESSION_BC);
 
 // デバイスに頼む機能。adapter はアダプターが持つ機能
 pub(crate) fn requested(adapter: Features) -> Features {
@@ -49,7 +50,7 @@ mod tests {
 
     #[test]
     fn optional_feature_is_requested_only_when_available() {
-        let optional = Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES;
+        let optional = Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES | Features::TEXTURE_COMPRESSION_BC;
 
         assert_eq!(requested(Features::INDIRECT_FIRST_INSTANCE), REQUIRED_FEATURES);
         assert_eq!(requested(Features::all()), REQUIRED_FEATURES | optional);
