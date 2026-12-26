@@ -8,7 +8,7 @@ use bytemuck::{Pod, Zeroable};
 
 use super::packer::{Placement, ShelfPacker};
 use crate::config::{FilterMode, LonasConfig};
-use crate::resource::{TextureContents, TextureData};
+use crate::resource::{CompressedData, TextureContents, TextureData};
 use wgpu::util::DeviceExt;
 
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
@@ -137,6 +137,14 @@ impl Atlas {
     pub(crate) fn add(&mut self, uploads: &mut Uploads<'_>, slot: u32, placement: Placement, data: TextureData) {
         assert_eq!((placement.width, placement.height), (data.width, data.height), "テクスチャの中身の大きさが配置と違います");
 
+        if let TextureContents::Compressed(image) = data.contents {
+            self.sources.remove(&slot);
+            self.separate.insert(slot, compressed(uploads.device, uploads.queue, &image));
+            self.placements.insert(slot, placement);
+            self.write_rect(uploads.device, uploads.queue, slot);
+            return;
+        }
+
         if placement.separate {
             let texture = create_texture(uploads.device, (placement.outer_width, placement.outer_height), 1, self.levels(&placement));
             let (array, single) = (array_view(&texture), layer_view(&texture, 0));
@@ -198,6 +206,8 @@ impl Atlas {
                 );
                 self.blit.copy(device, encoder, &target, &source, placement);
             }
+            // 登録の時は add が置き、中身を替えることはできない（update_* が Err にする）
+            TextureContents::Compressed(_) => unreachable!("圧縮したテクスチャの中身は替えられません"),
             TextureContents::External(frame) => {
                 self.blit.copy(device, encoder, &target, frame.texture(), placement);
                 frame.release(encoder);
@@ -402,6 +412,42 @@ fn create_texture(device: &wgpu::Device, (width, height): (u32, u32), layers: u3
             | wgpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
     })
+}
+
+// 圧縮した絵を、渡された段ごと、そのまま置く（§11 圧縮したままのテクスチャ）。描画で書けない形式なので、余白とミップマップは作らない
+fn compressed(device: &wgpu::Device, queue: &wgpu::Queue, image: &CompressedData) -> SeparateTexture {
+    assert!(
+        device.features().contains(wgpu::Features::TEXTURE_COMPRESSION_BC),
+        "この GPU は圧縮したテクスチャを置けません。GpuContext::supports_compressed_textures を確かめてください",
+    );
+
+    let (width, height) = image.sheet;
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("Lonas compressed texture"),
+        size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        mip_level_count: image.levels.len() as u32,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: image.format.wgpu(),
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+
+    for (level, bytes) in image.levels.iter().enumerate() {
+        // 小さい段でも、送るのは箱の単位
+        let (columns, rows) = ((width >> level).max(1).div_ceil(4), (height >> level).max(1).div_ceil(4));
+
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo { texture: &texture, mip_level: level as u32, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            bytes,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(columns * image.format.block_bytes()), rows_per_image: Some(rows) },
+            wgpu::Extent3d { width: columns * 4, height: rows * 4, depth_or_array_layers: 1 },
+        );
+    }
+
+    let (array, single) = (array_view(&texture), layer_view(&texture, 0));
+
+    SeparateTexture { texture, array, single }
 }
 
 fn array_view(texture: &wgpu::Texture) -> wgpu::TextureView {

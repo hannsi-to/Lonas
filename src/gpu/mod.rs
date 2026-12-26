@@ -396,6 +396,11 @@ impl GpuContext {
         self.surface(surface).render_scale()
     }
 
+    // ブロック圧縮の絵（ResourceManager::register_texture_compressed）を置けるか（§11 圧縮したままのテクスチャ）
+    pub fn supports_compressed_textures(&self) -> bool {
+        self.device.features().contains(wgpu::Features::TEXTURE_COMPRESSION_BC)
+    }
+
     // MSAA の絵（マスクの物も）を、描画のパスの間だけ持つか（§11 MSAA の絵をパスの間だけ持つ）。最初は false
     // true なら、対応する GPU（Apple シリコンなど）では MSAA の絵がメモリを使わない。描かれる物は変わらない。次の end_frame から効く
     // clear_color が None のフレームと、3D を含む DrawView が 2 つ以上のフレームでは、今まで通りメモリに持つ

@@ -19,6 +19,13 @@ pub(crate) struct Placement {
     pub height: u32,
 }
 
+impl Placement {
+    // 余白のない、そのテクスチャだけの画像。絵は左上から width × height（§11 圧縮したままのテクスチャ）
+    pub(crate) fn whole(width: u32, height: u32, outer_width: u32, outer_height: u32) -> Self {
+        Self { separate: true, mipmaps: false, layer: 0, outer_x: 0, outer_y: 0, outer_width, outer_height, inner_x: 0, inner_y: 0, width, height }
+    }
+}
+
 #[derive(Debug)]
 struct Shelf {
     y: u32,
