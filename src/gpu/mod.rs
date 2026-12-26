@@ -331,6 +331,30 @@ impl GpuContext {
         self.color_targets.get(target.0).expect("削除済みの ColorTargetId です").samples
     }
 
+    // target の中身を、with と同じテクスチャに置く（メモリを使い回す。§10 色の絵の使い回し）。大きさが違えば panic
+    // 描くと、同じテクスチャを使うほかの色の絵の中身も消える。後で要る中身を消さないように並べるのは、呼ぶ側
+    // target の前の中身は残らない。with を消しても、target はそのテクスチャを使い続ける
+    pub fn share_color_target(&mut self, target: ColorTargetId, with: ColorTargetId) {
+        assert_eq!(self.color_target_size(target), self.color_target_size(with), "share_color_target の色の絵は、大きさが同じでなければなりません");
+
+        let entry = self.color_targets.get(with.0).expect("上で確かめた");
+        let picture = (entry.texture.clone(), entry.view.clone());
+        self.color_targets.get_mut(target.0).expect("上で確かめた").share(picture);
+    }
+
+    // share_color_target をやめて、自分だけのテクスチャを持つ（中身は透明な黒から）
+    pub fn unshare_color_target(&mut self, target: ColorTargetId) {
+        assert!(self.color_targets.owns(target.0), "別の GpuContext の ColorTargetId です");
+        self.color_targets.get_mut(target.0).expect("削除済みの ColorTargetId です").unshare(&self.device);
+    }
+
+    // 2 つの色の絵が、同じテクスチャを使っているか
+    pub fn color_targets_share(&self, one: ColorTargetId, other: ColorTargetId) -> bool {
+        let texture = |id: ColorTargetId| self.color_targets.get(id.0).map(|entry| &entry.texture);
+
+        self.color_targets.owns(one.0) && self.color_targets.owns(other.0) && texture(one).is_some() && texture(one) == texture(other)
+    }
+
     // 以降、その ColorTargetId を end_frame_with_color_targets に渡すと panic。bind_texture で読んでいる物は透明な黒を読む（警告する）
     // target() で選んでいる物は描かない
     pub fn remove_color_target(&mut self, target: ColorTargetId) {

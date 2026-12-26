@@ -53,6 +53,18 @@ impl ColorTargetEntry {
         Self { size: (width, height), samples, texture, view, multisampled, backdrop: None }
     }
 
+    // ほかの色の絵と同じテクスチャを使う（GpuContext::share_color_target）
+    pub(crate) fn share(&mut self, (texture, view): (wgpu::Texture, wgpu::TextureView)) {
+        (self.texture, self.view) = (texture, view);
+    }
+
+    // 自分だけのテクスチャを作り直す（GpuContext::unshare_color_target）。中身は透明な黒から
+    pub(crate) fn unshare(&mut self, device: &wgpu::Device) {
+        let (width, height) = self.size;
+        let fresh = Self::new(device, width, height, 1);
+        (self.texture, self.view) = (fresh.texture, fresh.view);
+    }
+
     // MSAA の数を替える。MSAA の絵は作り直すので、前の中身は残らない（次に描く時は透明な黒から）。読む所の絵はそのまま
     pub(crate) fn set_samples(&mut self, device: &wgpu::Device, samples: u32) {
         if samples != self.samples {
