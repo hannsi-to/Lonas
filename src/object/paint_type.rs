@@ -222,19 +222,19 @@ fn triangulate_polygon(positions: &[Vector3f], rings: &[Range<usize>], winding: 
     let points = project_to_plane(positions, rings[0].clone(), winding);
     let outer_area = signed_area(&points[rings[0].clone()]);
 
-    if outer_area.abs() <= f32::EPSILON {
+    if !has_area(outer_area) {
         return Vec::new();
     }
 
     // 内部では外周を反時計回り、穴を時計回りに揃え、輪ごとに続けて並べる。どの辺でも多角形の内部が左になる
-    // 頂点が 3 個未満の穴・面積のない穴は使わない
+    // 頂点が 3 個未満の穴・面積のない穴は使わない。続けて同じ位置にある頂点は 1 つにする
     let mut order: Vec<usize> = Vec::new();
     let mut internal_rings = Vec::new();
 
     for (index, ring) in rings.iter().enumerate() {
         let area = signed_area(&points[ring.clone()]);
 
-        if ring.len() < 3 || area.abs() <= f32::EPSILON {
+        if ring.len() < 3 || !has_area(area) {
             continue;
         }
 
@@ -247,6 +247,20 @@ fn triangulate_polygon(positions: &[Vector3f], rings: &[Range<usize>], winding: 
             order.extend(ring.clone().rev());
         }
 
+        let mut kept = start;
+
+        for i in start..order.len() {
+            if kept == start || points[order[i]] != points[order[kept - 1]] {
+                order[kept] = order[i];
+                kept += 1;
+            }
+        }
+
+        while points[order[kept - 1]] == points[order[start]] {
+            kept -= 1;
+        }
+
+        order.truncate(kept);
         internal_rings.push(start..order.len());
     }
 
@@ -298,22 +312,59 @@ fn project_to_plane(positions: &[Vector3f], outer: Range<usize>, winding: Windin
         .collect()
 }
 
-fn signed_area(points: &[Vector2f]) -> f32 {
-    let sum: f32 = points
+// 塗れる広さがあるか。NaN・無限大の頂点がある形は、面積も有限の数にならない
+fn has_area(area: f64) -> bool {
+    area.is_finite() && area.abs() > f64::from(f32::EPSILON)
+}
+
+// f32 では、原点から離れた小さな形の向きを取り違えるため、f64 で計算する
+fn signed_area(points: &[Vector2f]) -> f64 {
+    let sum: f64 = points
         .iter()
         .enumerate()
         .map(|(i, a)| {
             let b = points[(i + 1) % points.len()];
-            a.x * b.y - b.x * a.y
+            f64::from(a.x) * f64::from(b.y) - f64::from(b.x) * f64::from(a.y)
         })
         .sum();
 
     sum * 0.5
 }
 
-// a → b → c が左に曲がれば正
-fn orient(a: Vector2f, b: Vector2f, c: Vector2f) -> f32 {
-    (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+// from から to への向き
+fn direction(from: Vector2f, to: Vector2f) -> [f64; 2] {
+    [f64::from(to.x) - f64::from(from.x), f64::from(to.y) - f64::from(from.y)]
+}
+
+// b が a の左にあれば正
+fn cross(a: [f64; 2], b: [f64; 2]) -> f64 {
+    a[0] * b[1] - a[1] * b[0]
+}
+
+// a → b → c が左に曲がれば正。f32 の座標の差と積は、f64 ならほとんど丸められない
+fn orient(a: Vector2f, b: Vector2f, c: Vector2f) -> f64 {
+    cross(direction(a, b), direction(a, c))
+}
+
+// 向き back から時計回りに回して、a と b のどちらに先に着くか
+// 角度（atan2）にすると、ほぼ同じ向きの 2 本が丸めで同じ角度になるため、外積の符号だけで比べる
+fn clockwise_order(back: [f64; 2], a: [f64; 2], b: [f64; 2]) -> std::cmp::Ordering {
+    // 0：back と同じ向き、1：半周より手前、2：ちょうど半周、3：半周より先
+    let half = |d: [f64; 2]| {
+        let side = cross(back, d);
+
+        if side < 0.0 {
+            1
+        } else if side > 0.0 {
+            3
+        } else if back[0] * d[0] + back[1] * d[1] < 0.0 {
+            2
+        } else {
+            0
+        }
+    };
+
+    half(a).cmp(&half(b)).then_with(|| cross(a, b).total_cmp(&0.0))
 }
 
 // 走査線は上から下へ進む。y が大きいほど上、同じ y なら x が小さいほど上
@@ -357,8 +408,9 @@ fn monotone_faces(points: &[Vector2f], links: &Links) -> Vec<Vec<usize>> {
     // 走査線の高さ y での辺の x
     let x_at = |edge: usize, y: f32| {
         let (a, b) = (points[edge], points[next(edge)]);
+        let [dx, dy] = direction(a, b);
 
-        if (a.y - b.y).abs() <= f32::EPSILON { a.x.min(b.x) } else { a.x + (y - a.y) * (b.x - a.x) / (b.y - a.y) }
+        if dy == 0.0 { f64::from(a.x.min(b.x)) } else { f64::from(a.x) + (f64::from(y) - f64::from(a.y)) * dx / dy }
     };
 
     let mut events: Vec<usize> = (0..n).collect();
@@ -375,17 +427,16 @@ fn monotone_faces(points: &[Vector2f], links: &Links) -> Vec<Vec<usize>> {
     let mut status: Vec<StatusEdge> = Vec::new();
     let mut diagonals: Vec<(usize, usize)> = Vec::new();
 
-    // v のすぐ左にある辺
-    let left_of = |status: &Vec<StatusEdge>, v: usize| -> usize {
+    // v のすぐ左にある辺。自分と交差する多角形では、ないことがある（その頂点には対角線を引かない）
+    let left_of = |status: &Vec<StatusEdge>, v: usize| -> Option<usize> {
         let p = points[v];
 
         status
             .iter()
             .enumerate()
-            .filter(|(_, s)| x_at(s.edge, p.y) <= p.x)
+            .filter(|(_, s)| x_at(s.edge, p.y) <= f64::from(p.x))
             .max_by(|(_, a), (_, b)| x_at(a.edge, p.y).total_cmp(&x_at(b.edge, p.y)))
             .map(|(index, _)| index)
-            .expect("頂点の左に辺がありません（自分と交差する多角形は扱わない）")
     };
     let position = |status: &Vec<StatusEdge>, edge: usize| status.iter().position(|s| s.edge == edge);
 
@@ -401,9 +452,10 @@ fn monotone_faces(points: &[Vector2f], links: &Links) -> Vec<Vec<usize>> {
                 }
             }
             VertexKind::Split => {
-                let left = left_of(&status, v);
-                diagonals.push((v, status[left].helper));
-                status[left].helper = v;
+                if let Some(left) = left_of(&status, v) {
+                    diagonals.push((v, status[left].helper));
+                    status[left].helper = v;
+                }
                 status.push(StatusEdge { edge: v, helper: v });
             }
             VertexKind::Merge => {
@@ -414,11 +466,12 @@ fn monotone_faces(points: &[Vector2f], links: &Links) -> Vec<Vec<usize>> {
                     }
                 }
 
-                let left = left_of(&status, v);
-                if kind(status[left].helper) == VertexKind::Merge {
-                    diagonals.push((v, status[left].helper));
+                if let Some(left) = left_of(&status, v) {
+                    if kind(status[left].helper) == VertexKind::Merge {
+                        diagonals.push((v, status[left].helper));
+                    }
+                    status[left].helper = v;
                 }
-                status[left].helper = v;
             }
             VertexKind::Regular => {
                 // 前の頂点が上にあるなら、多角形の内部は v の右側
@@ -431,11 +484,12 @@ fn monotone_faces(points: &[Vector2f], links: &Links) -> Vec<Vec<usize>> {
                     }
                     status.push(StatusEdge { edge: v, helper: v });
                 } else {
-                    let left = left_of(&status, v);
-                    if kind(status[left].helper) == VertexKind::Merge {
-                        diagonals.push((v, status[left].helper));
+                    if let Some(left) = left_of(&status, v) {
+                        if kind(status[left].helper) == VertexKind::Merge {
+                            diagonals.push((v, status[left].helper));
+                        }
+                        status[left].helper = v;
                     }
-                    status[left].helper = v;
                 }
             }
         }
@@ -458,10 +512,6 @@ fn trace_faces(points: &[Vector2f], links: &Links, diagonals: &[(usize, usize)])
         edges.push((b, a));
     }
 
-    let angle = |from: usize, to: usize| {
-        let d = points[to] - points[from];
-        d.y.atan2(d.x)
-    };
     let mut used = std::collections::HashSet::new();
     let mut faces = Vec::new();
 
@@ -476,16 +526,15 @@ fn trace_faces(points: &[Vector2f], links: &Links, diagonals: &[(usize, usize)])
         while used.insert((from, to)) {
             face.push(from);
             // 戻る向きから時計回りに最初の辺へ進む（最も鋭く左に曲がる）
-            let back = angle(to, from);
-            let next = neighbors[to]
+            let back = direction(points[to], points[from]);
+            let Some(next) = neighbors[to]
                 .iter()
                 .copied()
                 .filter(|&w| w != from)
-                .min_by(|&a, &b| {
-                    let turn = |w: usize| (back - angle(to, w)).rem_euclid(std::f32::consts::TAU);
-                    turn(a).total_cmp(&turn(b))
-                })
-                .expect("面をたどれません");
+                .min_by(|&a, &b| clockwise_order(back, direction(points[to], points[a]), direction(points[to], points[b])))
+            else {
+                break;
+            };
 
             (from, to) = (to, next);
         }
@@ -499,6 +548,11 @@ fn trace_faces(points: &[Vector2f], links: &Links, diagonals: &[(usize, usize)])
 // y 方向に単調な多角形（頂点は反時計回り）を三角形に分ける。O(n)
 fn triangulate_monotone(points: &[Vector2f], face: &[usize], triangles: &mut Vec<[usize; 3]>) {
     let n = face.len();
+
+    // 自分と交差する多角形では、面にならない切れ端ができることがある。その面だけを描かない
+    if n < 3 {
+        return;
+    }
 
     if n == 3 {
         push_ccw(points, triangles, [face[0], face[1], face[2]]);
@@ -596,7 +650,7 @@ mod tests {
             .chunks(3)
             .map(|t| {
                 let [a, b, c] = [t[0], t[1], t[2]].map(|i| Vector2f::new(positions[i as usize].x, positions[i as usize].y));
-                orient(a, b, c) * 0.5
+                (orient(a, b, c) * 0.5) as f32
             })
             .sum()
     }
@@ -619,7 +673,7 @@ mod tests {
         let indices = fill(&positions, &[], &[], Winding::CounterClockwiseXy).indices;
 
         assert_eq!(indices.len(), (xy.len() - 2) * 3, "三角形の数は頂点数 - 2");
-        assert!((area_of_triangles(&positions, &indices) - signed_area(&projected).abs()).abs() < 1e-3);
+        assert!((f64::from(area_of_triangles(&positions, &indices)) - signed_area(&projected).abs()).abs() < 1e-3);
 
         for t in indices.chunks(3) {
             let [a, b, c] = [t[0], t[1], t[2]].map(|i| projected[i as usize]);
@@ -895,6 +949,107 @@ mod tests {
         for t in indices.chunks(3) {
             let [a, b, c] = [t[0], t[1], t[2]].map(|i| positions[i as usize]);
             assert!((b - a).cross(c - a).y > 0.0, "{t:?} の表が外周と逆です");
+        }
+    }
+
+    // ---- 丸めの誤差・壊れた入力 ----
+
+    // 上の縁が正弦波、下が直線の多角形
+    fn wave(level: f32, height: f32, length: f32, bottom: f32, shift: f32) -> Vec<(f32, f32)> {
+        let mut xy: Vec<(f32, f32)> = (0..=72)
+            .map(|i| {
+                let x = 1920.0 * i as f32 / 72.0;
+                (x, level + (x / length * std::f32::consts::TAU + shift).sin() * height)
+            })
+            .collect();
+
+        xy.extend([(1920.0, bottom), (0.0, bottom)]);
+        xy
+    }
+
+    fn assert_area(xy: &[(f32, f32)]) {
+        let positions = points(xy);
+        let projected: Vec<Vector2f> = positions.iter().map(|p| Vector2f::new(p.x, p.y)).collect();
+        let expected = signed_area(&projected).abs();
+        let indices = fill(&positions, &[], &[], Winding::CounterClockwiseXy).indices;
+        let area: f64 = indices
+            .chunks(3)
+            .map(|t| {
+                let [a, b, c] = [t[0], t[1], t[2]].map(|i| projected[i as usize]);
+                orient(a, b, c) * 0.5
+            })
+            .sum();
+
+        assert!(expected > 0.0, "面積がありません");
+        assert!((area - expected).abs() <= expected * 1e-6, "面積が {expected} ではなく {area}");
+    }
+
+    // 波の谷どうしがほぼ同じ高さになると、同じ頂点から出る 2 本の対角線の向きが f32 の角度では区別できない
+    #[test]
+    fn waves_with_almost_level_diagonals() {
+        let horizon = 1080.0f32 * 0.56;
+        let waves = [(horizon, 10.0, 520.0, 12949), (horizon + 80.0, 16.0, 680.0, 490), (horizon + 180.0, 22.0, 840.0, 1032)];
+
+        for (level, height, length, step) in waves {
+            for step in std::iter::once(step).chain((0..20_000).step_by(40)) {
+                let shift = step as f32 / 20_000.0 * std::f32::consts::TAU;
+                assert_area(&wave(level, height, length, 1081.0, shift));
+            }
+        }
+    }
+
+    // 続けて同じ位置にある頂点は 1 つとして扱う
+    #[test]
+    fn repeated_vertices_are_filled_once() {
+        let shape = [(0.0, 0.0), (4.0, 0.0), (4.0, 4.0), (2.0, 1.0), (0.0, 4.0)];
+
+        for repeated in 0..shape.len() {
+            for count in 1..4 {
+                let mut xy = shape.to_vec();
+                xy.splice(repeated..repeated, std::iter::repeat_n(shape[repeated], count));
+                assert_area(&xy);
+                // 最後の頂点が最初の頂点に重なる形
+                xy.rotate_left(repeated + 1);
+                assert_area(&xy);
+            }
+        }
+    }
+
+    // 原点から離れた小さな形でも、向きを取り違えない
+    #[test]
+    fn small_polygon_far_from_origin() {
+        let (x, y) = (100_000.0, 100_000.0);
+        assert_area(&[(x, y), (x + 0.125, y), (x + 0.125, y + 0.125), (x + 0.0625, y + 0.03125), (x, y + 0.125)]);
+    }
+
+    // 正しく塗れない形でも panic せず、インデックスは範囲に収まる
+    #[test]
+    fn broken_polygons_do_not_panic() {
+        let check = |xy: &[(f32, f32)], breaks: &[Break]| {
+            for winding in [Winding::CounterClockwiseXy, Winding::FollowInput] {
+                let indices = fill(&points(xy), breaks, &[], winding).indices;
+                assert!(indices.len().is_multiple_of(3) && indices.iter().all(|&i| (i as usize) < xy.len()));
+            }
+        };
+
+        // 波が下の直線と交わる
+        check(&wave(703.2, 26.0, 1020.0, 721.0, 0.0), &[]);
+        // 数ではない頂点・無限に遠い頂点・f32 の端の大きさ
+        for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::MAX, f32::MIN_POSITIVE] {
+            check(&[(0.0, 0.0), (4.0, 0.0), (value, 4.0), (2.0, 1.0), (0.0, value)], &[]);
+        }
+
+        let mut rng = crate::memory::tlsf::tests::Rng::new(7);
+
+        for _ in 0..20_000 {
+            // 狭い格子の点をでたらめに結ぶ（交差・重なり・一直線が多い）
+            let count = 3 + rng.below(20) as usize;
+            let size = 2 + rng.below(8);
+            let xy: Vec<(f32, f32)> = (0..count).map(|_| (rng.below(size) as f32, rng.below(size) as f32)).collect();
+            let hole = Break::Hole(3 + rng.below(count as u64 - 2) as usize);
+
+            check(&xy, &[]);
+            check(&xy, &[hole]);
         }
     }
 }
